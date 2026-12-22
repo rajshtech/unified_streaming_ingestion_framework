@@ -99,7 +99,7 @@ object KafkaStreamSource {
            ): KafkaStreamSource = {
 
     val kafkaConfigs = getKafkaParams(sourceConfig, envConfig)
-    val startingOffsetConfigValue = configureStartingOffset(sourceConfig, sinkConfig, envConfig).toString
+    val startingOffsetConfigValue = configureStartingOffset(sourceConfig, sinkConfig, envConfig)
 
     val kafkaPayloadFormat = sourceConfig.getStringOpt("kafka_payload_format").getOrElse("avro")
     val jsonSchemaInferenceType = sourceConfig.getStringOpt("json_schema_inference_type").getOrElse("infer_as_value")
@@ -127,9 +127,9 @@ object KafkaStreamSource {
       "subscribe" -> topics
     ) ++ readOptionsMap
 
-    if (startingOffsetConfigValue.nonEmpty) {
-      kafkaParams ++ Map[String, String](
-        "startingOffsets" -> startingOffsetConfigValue
+    startingOffsetConfigValue.foreach { startingOffsets =>
+      kafkaParams = kafkaParams ++ Map[String, String](
+        "startingOffsets" -> startingOffsets
       )
     }
 

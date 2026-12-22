@@ -28,7 +28,6 @@ object EmailUtils {
     email.setFrom(EMAIL_FROM_ADDRESS)
     email.setSmtpPort(25)
     email.setStartTLSEnabled(false)
-    //email.setAuthentication("rajesh.m@sh.com", "P@ssword")
     email.setSubject(subject)
     email.setMsg(bodyMessage)
     email

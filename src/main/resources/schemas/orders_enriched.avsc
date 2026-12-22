@@ -1,0 +1,14 @@
+{
+  "type": "record",
+  "name": "OrderEnriched",
+  "namespace": "com.unified_streaming_ingestion_framework.orders",
+  "doc": "Value of topic orders_enriched_avro. Every field is optional with a default, so fields can be added later under BACKWARD compatibility.",
+  "fields": [
+    { "name": "order_id",    "type": ["null", "string"], "default": null },
+    { "name": "customer_id", "type": ["null", "string"], "default": null },
+    { "name": "amount",      "type": ["null", "double"], "default": null },
+    { "name": "status",      "type": ["null", "string"], "default": null },
+    { "name": "value_band",  "type": ["null", "string"], "default": null },
+    { "name": "kafka_ts",    "type": ["null", { "type": "long", "logicalType": "timestamp-millis" }], "default": null }
+  ]
+}

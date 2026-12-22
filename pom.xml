@@ -9,7 +9,7 @@
 
     <properties>
         <encoding>UTF-8</encoding>
-        <scala.version>2.12.10</scala.version>
+        <scala.version>2.12.18</scala.version> <!-- must match Spark 3.5.2 -->
         <spark.version>3.5.2</spark.version>
         <scala.spark.version>2.12</scala.spark.version>
         <sample.utils.version>1.1.2</sample.utils.version>
@@ -21,9 +21,16 @@
         <jar.scope>compile</jar.scope>
         <distribution.respository.id>snapshots</distribution.respository.id>
         <hadoop.version>3.3.4</hadoop.version>
+        <gcs.connector.version>hadoop3-2.2.36</gcs.connector.version> <!-- 3.x needs Hadoop 3.3.5+ -->
         <commonsemail.version>1.5</commonsemail.version>
         <springvault.version>2.3.2</springvault.version>
         <mssql.jdbc.version>12.8.1.jre11</mssql.jdbc.version>
+        <!-- Tests are skipped by default; run them with: mvn test -DskipTests=false
+             Specs tagged IntegrationTest need the docker-compose stack; skip them with -DtagsToExclude=IntegrationTest -->
+        <skipTests>true</skipTests>
+        <tagsToExclude></tagsToExclude>
+        <!-- Spark 3.5 on JDK 17 needs these module flags (spark-submit adds them itself) -->
+        <spark.test.jvm.args>--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED</spark.test.jvm.args>
     </properties>
 
     <repositories>
@@ -44,6 +51,40 @@
             <artifactId>hadoop-client-api</artifactId>
             <version>${hadoop.version}</version>
             <scope>compile</scope>
+        </dependency>
+        <!-- ADLS Gen2 (abfss://) and GCS (gs://) connectors. Provided: like Spark, they are kept out of the
+             uber jar and supplied by the cluster or by spark-submit packages/jars. -->
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-azure</artifactId>
+            <version>${hadoop.version}</version>
+            <scope>provided</scope>
+            <exclusions>
+                <!-- azure-storage asks for jackson-core 2.6, which would replace Spark's 2.15; httpclient
+                     would be downgraded too. Newer versions of both already come with Spark. -->
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.core</groupId>
+                    <artifactId>jackson-core</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apache.httpcomponents</groupId>
+                    <artifactId>httpclient</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.google.cloud.bigdataoss</groupId>
+            <artifactId>gcs-connector</artifactId>
+            <version>${gcs.connector.version}</version>
+            <classifier>shaded</classifier>
+            <scope>provided</scope>
+            <exclusions>
+                <!-- the shaded jar already contains its dependencies -->
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
         <dependency>
             <groupId>io.delta</groupId>
@@ -92,7 +133,8 @@
         <dependency>
             <groupId>org.scalatest</groupId>
             <artifactId>scalatest_${scala.spark.version}</artifactId>
-            <version>3.0.8</version>
+            <!-- 3.2.x: spark-testing-base pulls in scalatest-core 3.2.x, which clashes with 3.0.x -->
+            <version>3.2.17</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -231,6 +273,20 @@
 
     <dependencyManagement>
         <dependencies>
+            <!-- Spark 3.5 uses SLF4J 2.x. kafka-clients and others pull in slf4j-api 1.7.x, which
+                 ignores the log4j-slf4j2-impl binding and silently drops all logs in IDE runs. -->
+            <dependency>
+                <groupId>org.slf4j</groupId>
+                <artifactId>slf4j-api</artifactId>
+                <version>2.0.7</version>
+            </dependency>
+            <!-- Keep every Scala artifact on Spark's Scala version; mismatches break closure
+                 deserialization ("too many arguments") when run outside spark-submit. -->
+            <dependency>
+                <groupId>org.scala-lang</groupId>
+                <artifactId>scala-reflect</artifactId>
+                <version>${scala.version}</version>
+            </dependency>
             <dependency>
                 <groupId>org.apache.spark</groupId>
                 <artifactId>spark-hive_${scala.spark.version}</artifactId>
@@ -268,49 +324,6 @@
                 </configuration>
             </plugin>
 
-            <!-- JFrog publish (unchanged) -->
-            <plugin>
-                <groupId>org.jfrog.buildinfo</groupId>
-                <artifactId>artifactory-maven-plugin</artifactId>
-                <version>3.6.1</version>
-                <inherited>false</inherited>
-                <executions>
-                    <execution>
-                        <id>build-info</id>
-                        <goals><goal>publish</goal></goals>
-                        <configuration>
-                            <artifactory><includeEnvVars>false</includeEnvVars></artifactory>
-                            <deployProperties>
-                                <agent.name>{{AGENT_NAME}}</agent.name>
-                                <agent.version>{{AGENT_VERSION}}</agent.version>
-                                <build.id>{{BUILD_ID}}</build.id>
-                                <vcs.branch>{{VCS_BRANCH}}</vcs.branch>
-                                <vcs.url>{{VCS_URL}}</vcs.url>
-                                <vcs.revision>{{VCS_REVISION}}</vcs.revision>
-                            </deployProperties>
-                            <buildInfo>
-                                <agentName>{{AGENT_NAME}}</agentName>
-                                <agentVersion>{{AGENT_VERSION}}</agentVersion>
-                                <buildName>{{BUILD_NAME}}</buildName>
-                                <buildNumber>{{BUILD_NUMBER}}</buildNumber>
-                                <buildUrl>{{BUILD_URL}}</buildUrl>
-                                <vcsRevision>{{VCS_REVISION}}</vcsRevision>
-                                <principal>{{BUILD_PRINCIPAL}}</principal>
-                            </buildInfo>
-                            <publisher>
-                                <contextUrl>https://artifacts.samplerj.com/artifactory</contextUrl>
-                                <repoKey>maven-local</repoKey>
-                                <snapshotRepoKey>maven-local</snapshotRepoKey>
-                                <publishArtifacts>true</publishArtifacts>
-                                <publishBuildInfo>true</publishBuildInfo>
-                                <username>${artifactory_username}</username>
-                                <password>${artifactory_password}</password>
-                            </publisher>
-                        </configuration>
-                    </execution>
-                </executions>
-            </plugin>
-
             <!-- scalatest runner (unchanged) -->
             <plugin>
                 <groupId>org.scalatest</groupId>
@@ -319,7 +332,9 @@
                 <configuration>
                     <reportsDirectory>${project.build.directory}/surefire-reports</reportsDirectory>
                     <junitxml>.</junitxml>
-                    <skipTests>true</skipTests>
+                    <skipTests>${skipTests}</skipTests>
+                    <argLine>-Xmx2g ${spark.test.jvm.args}</argLine>
+                    <tagsToExclude>${tagsToExclude}</tagsToExclude>
                     <filereports>TestSuite.txt</filereports>
                 </configuration>
                 <executions>
@@ -429,18 +444,4 @@
         </plugins>
     </build>
 
-    <distributionManagement>
-        <repository>
-            <id>central</id>
-            <name>maven-releases</name>
-            <url>https://artifacts.samplerj.com/artifactory/maven-local/</url>
-            <layout>default</layout>
-        </repository>
-        <snapshotRepository>
-            <id>snapshots</id>
-            <name>maven-snapshots</name>
-            <url>https://artifacts.samplerj.com/artifactory/maven-local/</url>
-            <layout>default</layout>
-        </snapshotRepository>
-    </distributionManagement>
 </project>

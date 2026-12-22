@@ -6,6 +6,7 @@ import com.google.gson.Gson
 import com.unified_streaming_ingestion_framework.spark.components.utils.CommonUtils.{EmailNotification, ShutdownHook, emailBodyMessage}
 import com.unified_streaming_ingestion_framework.spark.components.spark_utils.EmailUtils
 import com.typesafe.config.Config
+import com.unified_streaming_ingestion_framework.spark.components.ConfigUtil
 import org.apache.kafka.clients.consumer.{KafkaConsumer, OffsetAndMetadata}
 import org.apache.kafka.common.TopicPartition
 import org.apache.spark.sql.streaming.StreamingQueryListener
@@ -36,7 +37,7 @@ class KafkaLagListener(
 
   override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {
     try {
-      val triggerOnce = sinkConfig.getString("trigger_once").toBoolean
+      val triggerOnce = sinkConfig.getStringOpt("trigger_once").getOrElse("false").toBoolean
       if (shutdownHook.stopFlagSet.isFlagged() && !shutdownHook.shutdownThread.isAlive) {
         shutdownHook.shutdownThread.start()
       }
@@ -193,7 +194,7 @@ class KafkaLagListener(
 
   override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit = {
     logger.info("Query terminated")
-    val triggerOnce = sinkConfig.getString("trigger_once").toBoolean
+    val triggerOnce = sinkConfig.getStringOpt("trigger_once").getOrElse("false").toBoolean
     if ((shutdownHook.shutdownLatch.getCount == 0 || triggerOnce) && shutdownHook.applicationLock.get()) {
       shutdownHook.applicationLock.set(false)
       logger.info("Released the lock")

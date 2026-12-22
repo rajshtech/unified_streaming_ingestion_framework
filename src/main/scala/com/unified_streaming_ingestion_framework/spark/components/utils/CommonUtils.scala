@@ -43,14 +43,19 @@ object CommonUtils {
    * @return Map of schema registry params
    */
   def getSchemaRegistryConfigs(kafkaConfigs: Map[String, String], envConfig: Config): Map[String, String] = {
-    Map[String, String](
+    val baseConfigs = Map[String, String](
       "schema.registry.url" -> kafkaConfigs("kafka_schema_registry"),
       "basic.auth.credentials.source" -> envConfig.getString("basic_auth_credentials_source"),
-      //      "ssl.ca.location" -> "\\projects\\hot_fix\\spark_streaming_framework\\cacert.pem",
-      "basic.auth.user.info" -> s"${envConfig.getString("kafka.username")}:${envConfig.getString("kafka.password")}",
-      "schema.registry.ssl.truststore.location" -> "//Documents//downlds//server.truststore.jks",
-      "schema.registry.ssl.truststore.password" -> ""
+      "basic.auth.user.info" -> s"${envConfig.getString("kafka.username")}:${envConfig.getString("kafka.password")}"
     )
+    // Only configure a truststore when one is provided (needed for an https registry with a private CA).
+    val sslConfigs = envConfig.getStringOpt("schema_registry_truststore_location").map { location =>
+      Map[String, String](
+        "schema.registry.ssl.truststore.location" -> location,
+        "schema.registry.ssl.truststore.password" -> envConfig.getStringOpt("schema_registry_truststore_password").getOrElse("")
+      )
+    }.getOrElse(Map.empty[String, String])
+    baseConfigs ++ sslConfigs
   }
 
   // Not using method as latest schema being pulled by setting up AbrisConfig but keeping just for reference
@@ -465,7 +470,7 @@ object CommonUtils {
       conf.set("fs.s3a.multiobjectdelete.enable", "false")
       conf.set("fs.s3a.fast.upload", "true")
       conf.set("fs.s3a.connection.timeout", "200000")
-      conf.set("fs.s3a.connection.ssl.enabled", "true")
+      conf.set("fs.s3a.connection.ssl.enabled", envConfig.getStringOpt("s3_ssl_enabled").getOrElse("true"))
 
 
       logger.info("S3 config set up completed")
@@ -556,8 +561,11 @@ object CommonUtils {
   def getReadOrWriteStreamOptions(config: Config, optionType: String): Option[Map[String, String]] = {
     if (config.hasPath(optionType)) {
       val optionsConfig = config.getConfig(optionType)
+      // entry.getKey is a path expression: a quoted key such as "kafka.acks" comes back with its
+      // quotes, so join the path elements to get the option name Spark expects.
       Some(optionsConfig.entrySet().asScala.map { entry =>
-        entry.getKey -> optionsConfig.getString(entry.getKey)
+        com.typesafe.config.ConfigUtil.splitPath(entry.getKey).asScala.mkString(".") ->
+          optionsConfig.getString(entry.getKey)
       }.toMap)
     } else {
       None
@@ -569,11 +577,11 @@ object CommonUtils {
    *
    * @param args -cli arguments
    */
-  def configureStartingOffset(sourceConfig: Config, sinkConfig: Config, envConfig: Config): Unit = {
+  def configureStartingOffset(sourceConfig: Config, sinkConfig: Config, envConfig: Config): Option[String] = {
 
     val spark: SparkSession = SparkSession.getActiveSession.get
     val conf = spark.sparkContext.hadoopConfiguration
-    val autoOffsetToggle = sinkConfig.getString("auto_offset_toggle")
+    val autoOffsetToggle = sinkConfig.getStringOpt("auto_offset_toggle").getOrElse("false")
     val checkpointPath = sinkConfig.getString("checkpoint_path")
 
     /**
@@ -592,21 +600,23 @@ object CommonUtils {
         val checkpointArchivePath = s"${checkpointPath}_archive/checkpoint=$checkpointDateVersion"
 
         logger.info(s"Copy the checkpoint data to archive location $checkpointArchivePath")
-        moveFiles(checkpointPath, checkpointArchivePath)
+        moveFiles(checkpointPath, checkpointArchivePath, conf)
 
         logger.info(s"Delete the checkpoint directory $checkpointPath")
         deleteFiles(s"$checkpointPath/", conf)
         logger.info(s"Cleaning up the checkpoint directory $checkpointArchivePath")
         cleanUpLogs(s"${checkpointPath}_archive", conf, 30)
         logger.info(s"The derived value of starting offset is $startingOffset")
-        startingOffset
+        Some(startingOffset)
       }
       else {
         logger.info("The New topic is not added, and continuing the process")
-
+        None
       }
     } else {
+      // Only consulted by Spark when there is no checkpoint yet; defaults to Spark's own "latest".
       logger.info("Checkpoint directory does not exist, processing as initial run")
+      sourceConfig.getStringOpt("starting_offsets")
     }
 
   }

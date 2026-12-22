@@ -140,6 +140,7 @@ class DeltalakeStreamSink(config: DeltalakeConfig, spark: SparkSession) extends 
         log.info(s"partition Columns provided are $partitionCols")
         log.info(s"The targetPath provided is $targetPath")
         log.info(s"The checkpointPath provided is $checkpointPath")
+        dataFrame.printSchema()
         dataFrame
           .writeStream
           .format(sourceFormat)

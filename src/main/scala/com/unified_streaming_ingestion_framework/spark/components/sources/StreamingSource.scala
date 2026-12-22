@@ -28,8 +28,8 @@ object StreamingSourceBuilder {
 
     sourceType.toLowerCase match {
       case "kafka" => KafkaStreamSource(sourceConfig, envConfig, sinkConfig, shutdownHook, emailNotification)
-//      case "s3" => S3StreamSource(sourceConfig)
-      case _ => throw new IllegalArgumentException("Unsupported source type")
+      case "s3" | "adls" | "gcs" | "file" | "delta" => S3StreamSource(sourceConfig)
+      case _ => throw new IllegalArgumentException(s"Unsupported source type: $sourceType")
     }
   }
 }

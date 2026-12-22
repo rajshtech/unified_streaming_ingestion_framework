@@ -2,15 +2,17 @@
 
 A config-driven Spark Structured Streaming framework for moving data between systems without writing new Spark code for every pipeline. A pipeline is defined entirely by a HOCON config file: pick a **source**, a chain of **transforms**, and a **sink**, and the framework wires them together.
 
-Currently implemented and tested end-to-end: **Kafka → Delta Lake**.
+Currently implemented and tested end-to-end: **Kafka → Delta Lake**, **Kafka → Parquet files**, **Kafka → Kafka**, **S3 files → Kafka** and **Delta → Kafka**.
 
 ## How it works
 
 ```
 Source (readStream)  ──▶  Transform chain  ──▶  Sink (writeStream)
      KafkaStreamSource        ChainTransform          DeltalakeStreamSink
-                               ├─ SqlSelectTransform
-                               └─ CustomTransform
+     S3StreamSource            ├─ SqlSelectTransform  FileStreamSink
+     (files / Delta)           ├─ CustomTransform     KafkaStreamSink
+                               ├─ FilterTransform
+                               └─ SqlTransform
 ```
 
 Every pipeline runs through the same entry point, [`UnifiedStreamingManager`](src/main/scala/com/unified_streaming_ingestion_framework/spark/pipelines/UnifiedStreamingManager.scala):
@@ -29,14 +31,18 @@ Source, transform, and sink types are each resolved through a small factory/buil
 | Component | Status |
 |---|---|
 | Kafka source (Avro via Schema Registry, or JSON — value-as-string / struct-with-explicit-schema) | ✅ Implemented |
+| S3 / file / Delta source (json, csv, parquet, orc, avro, text, delta) | ✅ Implemented |
 | Delta Lake sink (insert and merge/upsert) | ✅ Implemented |
-| `select` / `custom` / `chain` transforms | ✅ Implemented |
+| Kafka sink (JSON, raw passthrough, Avro / Confluent Avro with Schema Registry, keys, headers, SASL) | ✅ Implemented |
+| `select` / `custom` / `filter` / `sql` / `chain` transforms | ✅ Implemented |
 | File-based secrets | ✅ Implemented |
 | HashiCorp Vault secrets | ⚠️ Implemented, untested here |
 | Env-var secrets | ⚠️ Implemented, untested here |
 | API/HTTPS-based secrets | ❌ Not implemented |
-| S3 source, S3/Kafka/SQL/Greenplum sinks | ❌ Not implemented |
-| `sql` / `filter` transforms | ❌ Not implemented |
+| File sink (parquet, orc, avro, json, csv, text; append only) | ✅ Implemented |
+| Google Cloud Storage (`gs://`) | ✅ Delta and Parquet tested against an emulator, not a real bucket |
+| ADLS Gen2 (`abfss://`) | ⚠️ Implemented; the connector accepts the settings, but no real storage account has been tested |
+| SQL/Greenplum sinks | ❌ Not implemented |
 | Auto-offset-toggle (detect newly-added topics on restart) | ⚠️ Implemented, lightly tested — only exercised once a checkpoint already exists |
 
 Unimplemented sink/source types fail fast with a clear `UnsupportedOperationException` / `IllegalArgumentException` rather than doing something silently wrong.
@@ -56,7 +62,7 @@ src/main/scala/.../spark/
 ├── pipelines/            # Entry point: UnifiedStreamingManager, StreamingPipelineController
 └── components/
     ├── sources/          # StreamingSource + StreamingSourceBuilder, KafkaStreamSource
-    ├── sinks/             # StreamingSink + StreamingSinkBuilder, DeltalakeStreamSink
+    ├── sinks/             # StreamingSink + StreamingSinkBuilder, Delta/File/Kafka sinks
     ├── transformers/      # StreamingTransform + StreamingTransformFactory, Chain/SqlSelect/Custom
     ├── secret_manager/    # SecretsEngine + File/Env/Vault/Https IO clients
     ├── listeners/         # KafkaLagListener - offset tracking & commit-back-to-Kafka
@@ -65,11 +71,14 @@ src/main/scala/.../spark/
     └── utils/             # Shared config/Kafka-param helpers
 
 src/main/resources/
-├── kafka2delta.conf        # Sample Kafka → Delta pipeline config
+├── kafka2delta.conf        # Sample Kafka → Delta pipeline config (local filesystem)
+├── pipelines/local/        # Validated local pipeline configs, one per flow (see catalog below)
+├── pipelines/cloud/        # Templates for ADLS and GCS targets
 └── config_secrets.example  # Template for local file-based secrets (copy to config_secrets)
 
-docker-compose.yml           # Single-node Kafka (KRaft mode, SASL_PLAINTEXT) for local dev
+docker-compose.yml           # Local Kafka (KRaft, SASL), Schema Registry, S3 (SeaweedFS)
 docker/secrets/broker_jaas.conf.example  # Template broker credentials (copy to broker_jaas.conf)
+scripts/local/               # Helper scripts: create topics, produce JSON/Avro, run pipelines, query S3
 ```
 
 ## Running the sample pipeline locally
@@ -147,6 +156,235 @@ spark-sql \
   -e "SELECT * FROM delta.\`/absolute/path/to/target_lo/data\`"
 ```
 
+## Local end-to-end stack and pipeline catalog
+
+`docker compose up -d` starts everything the pipelines need locally:
+
+| Service | Address | Purpose |
+|---|---|---|
+| `kafka` | `localhost:9092` (SASL_PLAINTEXT) | Broker for the pipeline; `kafka:29092` for other containers |
+| `schema-registry` | `http://localhost:8081` | Confluent Schema Registry for Avro topics |
+| `s3` | `http://localhost:9000` | S3-compatible object store ([SeaweedFS](https://github.com/seaweedfs/seaweedfs)); `s3-init` creates the `lake` bucket |
+| `s3` file browser | `http://localhost:8888/buckets/lake/` | Browse folders and download files in a web browser (no login; this machine only) |
+
+MinIO's container images are no longer published, so SeaweedFS is used instead. The pipeline talks to it over `s3a://`, through the same code path it uses for real S3. S3 credentials default to `localadmin` / `localadmin-secret` (override with `S3_ACCESS_KEY` / `S3_SECRET_KEY`) and must match `s3_*` in `config_secrets`.
+
+### Helper scripts (`scripts/local/`, run from the repo root in Git Bash or any POSIX shell)
+
+| Script | What it does |
+|---|---|
+| `create_topic.sh <topic> [partitions]` | Creates a topic (SASL auth from `config_secrets`) |
+| `produce_json.sh <topic> < file.jsonl` | One JSON message per line |
+| `produce_avro.sh <topic> <schema.avsc> < file.jsonl` | Confluent Avro; registers `<topic>-value` in Schema Registry |
+| `run_pipeline.sh <config> <pipeline_name>` | `spark-submit` with Delta + hadoop-aws on the classpath; prefix with `WITH_AZURE=1` / `WITH_GCS=1` for `abfss://` / `gs://` paths |
+| `query.sh '<sql>'` | Spark SQL against the local S3, e.g. ``SELECT * FROM delta.`s3a://lake/orders_json/data` `` |
+
+They need `SPARK_HOME` pointing at Spark **3.5.x** (Delta 3.2 does not run on 3.4) and the uber jar built (`mvn clean package -DskipTests`). Sample data lives in `scripts/local/data/`.
+
+### Pipeline configs (`src/main/resources/pipelines/local/`)
+
+| Config | Flow | Status (validated locally) |
+|---|---|---|
+| `kafka_json_to_delta_s3.conf` | JSON + explicit schema → Delta on S3, append | ✅ Works. Malformed messages become all-NULL rows |
+| `kafka_json_value_to_delta_s3.conf` | JSON kept as raw string → Delta on S3 | ✅ Works |
+| `kafka_json_dynamic_to_delta_s3.conf` | JSON, schema inferred per batch → Delta on S3 | ✅ Works (bad lines go to `_corrupt_record`). Reads each batch 3× |
+| `kafka_json_upsert_delta_s3.conf` | JSON → Delta on S3, MERGE on `order_id` | ⚠️ Runs, but duplicate keys within a batch keep an arbitrary row (not the latest); malformed messages add NULL-key rows |
+| `kafka_avro_to_delta_s3.conf` | Confluent Avro via Schema Registry → Delta on S3 | ✅ Works |
+| `kafka_json_to_parquet_s3.conf` | JSON → Parquet on S3 | ✅ Works |
+| `kafka_json_to_kafka.conf` | JSON → filter + SQL transforms → Kafka `orders_enriched`, keyed by `order_id` | ✅ Works; restart sends only new messages |
+| `kafka_to_kafka_mirror.conf` | Kafka → Kafka byte-for-byte copy (any payload) | ✅ Works, also into a topic with fewer partitions |
+| `s3_json_to_kafka.conf` | JSON files under `s3a://lake/landing/orders/` → Kafka `orders_from_s3` | ✅ Works; new files picked up on the next run/batch |
+| `delta_to_kafka.conf` | Delta table on S3 → Kafka `orders_from_delta` | ✅ Works |
+| `kafka_json_to_kafka_avro.conf` | JSON → filter + SQL → Confluent Avro `orders_enriched_avro`, schema from `src/main/resources/schemas/orders_enriched.avsc` | ✅ Works; decoded with Confluent's `kafka-avro-console-consumer` |
+| `s3_json_to_kafka_avro.conf` | JSON files → Confluent Avro key and value `orders_from_s3_avro`, schemas generated and registered | ✅ Works |
+
+To drop a file into the local S3 landing path: `curl -F "file=@scripts/local/data/orders_batch1.jsonl" http://localhost:8888/buckets/lake/landing/orders/`. Read a topic back with `docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --consumer.config /tmp/client.properties --topic <topic> --from-beginning` (after any helper script has written `/tmp/client.properties`).
+
+Example, end to end:
+
+```bash
+docker compose up -d
+mvn clean package -DskipTests
+scripts/local/create_topic.sh orders_json
+scripts/local/produce_json.sh orders_json < scripts/local/data/orders_batch1.jsonl
+scripts/local/run_pipeline.sh src/main/resources/pipelines/local/kafka_json_to_delta_s3.conf orders_json_delta
+scripts/local/query.sh 'SELECT * FROM delta.`s3a://lake/orders_json/data`'
+```
+
+### Running from an IDE (IntelliJ / PyCharm)
+
+IntelliJ picks up the shared run configuration **`streaming_run (local)`** from `.run/streaming_run_local.run.xml`; change its `config_path` / `pipeline_name` to run another pipeline. To create one by hand, use an **Application** configuration with the settings below. The VM options field is hidden by default: **Modify options → Add VM options**.
+
+| Setting | Value |
+|---|---|
+| Main class | `com.unified_streaming_ingestion_framework.spark.pipelines.StreamingPipelineController` |
+| Program arguments | `config_path=src/main/resources/pipelines/local/kafka_json_to_delta_s3.conf pipeline_name=orders_json_delta app_name=ide spark_master=local[*]` |
+| Working directory | the repository root (config and secret paths are relative) |
+| Classpath | the project module, with **"Add dependencies with 'provided' scope to classpath"** ticked (Spark is `provided`) |
+| VM options (JDK 17) | `--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED` |
+
+`spark_master` is required when not using `spark-submit`; without it Spark fails with "A master URL must be set". After changing `pom.xml`, reload the Maven project in the IDE so it picks up the pinned Scala (2.12.18) and SLF4J (2.0.7) versions.
+
+## Setting up a Kafka source
+
+A Kafka source is configured in two places: **secrets** (where to connect and as whom) and the **`source`** block (what to read and how to decode it). `kafka_json_to_delta_s3.conf` is the commented reference.
+
+**1. Secrets** (`envConfig`). Resolved from `file`, `env` or `vault` into `envConfig.<type>.<key>`:
+
+```hocon
+"envConfig": {
+  "file": { "fetch_creds": [
+    { "type": "kafka",         "path": "src/main/resources/config_secrets", "keys": ["username:kafka_user", "password:kafka_pwd"] },
+    { "type": "kafka_configs", "path": "src/main/resources/config_secrets", "keys": ["kafka_sasl_bootstrap_servers"] }
+  ]}
+}
+```
+
+- `kafka.username` / `kafka.password`: SASL credentials (`"<name in config>:<name in secret store>"`).
+- `kafka_configs.kafka_sasl_bootstrap_servers`: the brokers (required). Add `kafka_schema_registry` for Avro.
+- List keys explicitly: `"keys": []` loads every key in the file, and all of them are passed to Spark as Kafka options (passwords and S3 keys included).
+- For `env`, the same structure without `path`; values come from environment variables. For `vault`, add `url`, `port`, `nameSpace`; AppRole credentials come from the `vault_role_id` / `vault_secret_id` env vars.
+
+**2. Connection and auth** (`source`):
+
+| Key | Value | Notes |
+|---|---|---|
+| `source_type` | `kafka` | |
+| `topics` / `topic_pattern` | list / regex | A pattern is resolved to a topic list once, at start-up |
+| `kafka_ssl_enabled` | `"true"` | Means "SASL on". Must be `true` today; `false` crashes at start-up |
+| `kafka_security_protocol` | `SASL_PLAINTEXT` / `SASL_SSL` | |
+| `sasl_mechanism` | `PLAIN` | Only PLAIN works; SCRAM, mTLS and IAM are not supported yet |
+| `groupId_prefix` | e.g. `orders` | Spark consumes as `<prefix>-<uuid>` |
+| `group_id` | e.g. `orders_delta` | Group the framework commits processed offsets to after each batch (lag monitoring only; the checkpoint is the source of truth) |
+
+**3. Reading position and throughput**: `starting_offsets` (`earliest` / `latest` / JSON; first run only), `max_offsets_per_trigger`, and `target.auto_offset_toggle: "true"` to start topics added later from `earliest` on restart.
+
+**4. Payload decoding**:
+
+| `kafka_payload_format` | `json_schema_inference_type` | Result |
+|---|---|---|
+| `json` | `infer_as_struct` + `infer_as_struct: "<Spark StructType JSON>"` | Parsed into `recordValue`; select `recordValue.*` in a transform |
+| `json` | `infer_as_value` | `value` stays binary; `cast(value as string)` in a transform |
+| `json` | `infer_schema_dynamically` | Schema inferred per micro-batch (Delta insert only); keep `value` as a string column |
+| `avro` (default) | — | Decoded into `recordValue` with the latest `<first topic>-value` schema. Needs `envConfig.vault_schema_registry_enabled: "true"` (means "use Schema Registry"), `basic_auth_credentials_source: "USER_INFO"`, and `kafka_configs.kafka_schema_registry`. For an https registry with a private CA, set `envConfig.schema_registry_truststore_location` / `_password` |
+
+Every message also carries the Kafka columns `key`, `value`, `topic`, `partition`, `offset`, `timestamp`, which you can select in the transform.
+
+## Transforms
+
+`transform` is either one transform or a `chain` of them, applied in order. All of them work on streaming DataFrames.
+
+| `type` | Keys | Does |
+|---|---|---|
+| `select` | `selectExpr: [...]` | `df.selectExpr(...)` |
+| `custom` | `custom_transform: { name: "<expr> as name" }` | Adds derived columns |
+| `filter` | `filters: ["status = 'NEW'", "amount > 100"]` | Keeps rows matching **all** expressions |
+| `sql` | `table`, `query` | Registers the DataFrame as temp view `table` and runs `query` on it |
+
+`sql` on a stream supports projections, filters, functions, CASE and joins with static tables. Aggregations need a watermark, and the Kafka and file sinks only accept append output; give each `sql` step its own `table` name.
+
+## Setting up an S3 / file / Delta source
+
+```hocon
+"source": {
+  "source_type": "s3",                 # s3 | adls | gcs | file | delta (delta implies format delta)
+  "format": "json",                    # json | csv | parquet | orc | avro | text | delta
+  "path": "s3a://lake/landing/orders/",
+  "schema": "order_id STRING, amount DOUBLE",   # DDL or StructType JSON
+  "read_options": { "maxFilesPerTrigger": "10", "header": "true" }
+}
+```
+
+File streams need a schema. Without `schema`, it is inferred once at start-up from the files already at `path` (start-up fails with a hint if the path is empty). Delta and text sources don't need one. S3 credentials come from `envConfig.s3_enabled` / `envConfig.s3.*`, as for the Delta sink.
+
+## Setting up a file sink
+
+```hocon
+"target": {
+  "sink_type": "file",                 # file | s3 | adls | gcs - the same sink; the path decides the storage
+  "format": "parquet",                 # parquet (default) | orc | avro | json | csv | text
+  "target_path": "s3a://lake/orders/data",
+  "checkpoint_path": "s3a://lake/orders/_checkpoint",
+  "partitionBy": "batchid",            # optional, ';'-separated
+  "trigger_once": "false", "trigger_seconds": "10",
+  "write_options": { "compression": "snappy", "maxRecordsPerFile": "1000000" }
+}
+```
+
+Append only: use `sink_type: "delta"` for upserts, and for `infer_schema_dynamically`. Spark tracks committed files in `<target_path>/_spark_metadata`; Spark readers use it to skip files from failed batches, but other engines don't. Every micro-batch writes at least one file per partition, so choose `trigger_seconds` accordingly.
+
+## Cloud storage: S3, ADLS Gen2, GCS
+
+The Delta and file sinks, the file/Delta source, and checkpoints work with any of these paths. Credentials go in `envConfig`; without the `*_enabled` flag the cluster's own settings are used.
+
+| Storage | Path | `envConfig` |
+|---|---|---|
+| S3 | `s3a://bucket/...` | `s3_enabled: "true"`, `s3.access_key` / `secret_key` / `endpoint` |
+| ADLS Gen2 | `abfss://container@account.dfs.core.windows.net/...` | `adls_enabled: "true"`, `adls.storage_account`, `adls.auth_type`: `account_key` (`account_key`), `service_principal` (`tenant_id`, `client_id`, `client_secret`) or `managed_identity` (optional `tenant_id`, `client_id`) |
+| GCS | `gs://bucket/...` | `gcs_enabled: "true"`, `gcs.auth_type`: `service_account` (`keyfile`, a JSON key path present on every node), `application_default` (`GOOGLE_APPLICATION_CREDENTIALS`, otherwise the VM's service account) or `none` |
+
+Load secrets with `fetch_creds` entries of `type` `adls` / `gcs`; see `pipelines/cloud/` for complete examples. One ADLS account can be configured per pipeline.
+
+The connectors are not in the uber jar. Clusters on Azure and Google Cloud usually provide them; otherwise add `--packages org.apache.hadoop:hadoop-azure:3.3.4`, or `--jars` with `gcs-connector-hadoop3-2.2.36-shaded.jar`. GCS connector 3.x needs Hadoop 3.3.5 or newer and fails on Spark 3.5's bundled 3.3.4.
+
+## Setting up a Kafka sink
+
+```hocon
+"target": {
+  "sink_type": "kafka",
+  "topic": "orders_out",
+  "checkpoint_path": "s3a://lake/orders_out/_checkpoint",
+  "trigger_once": "false", "trigger_seconds": "10",
+  "value_format": "auto",              # auto | json | raw
+  "key_expr": "order_id",              # optional SQL expression
+  "value_columns": ["order_id", "amount"],   # optional, json only
+  "include_headers": "false",
+  "kafka_ssl_enabled": "true", "kafka_security_protocol": "SASL_SSL", "sasl_mechanism": "PLAIN",
+  "credentials_key": "kafka",          # envConfig.<key>.username / password
+  "bootstrap_servers": "host:9092",    # optional; default envConfig.kafka_configs.kafka_sasl_bootstrap_servers
+  "max_request_size": "10485760",
+  "write_options": { "kafka.acks": "all", "kafka.compression.type": "lz4" }
+}
+```
+
+- **Value**: `json` serializes the row (or `value_columns`) with `to_json`; `raw` sends an existing `value` column as it is; `auto` picks `raw` when there is a `value` column (Kafka → Kafka copy) and `json` otherwise (any other source); `avro_confluent` / `avro`: see below.
+- **Key**: `key_expr`, or in raw mode the existing `key` column; none means Kafka's default partitioner.
+- Only `key`, `value` and (optionally) `headers` are sent. The source's `topic`/`partition` columns are dropped, so a Kafka → Kafka job never writes to the source's partition numbers.
+- Use a different `credentials_key` (and `bootstrap_servers`) to write to a different cluster than the one you read from.
+
+### Avro and Schema Registry
+
+```hocon
+"value_format": "avro_confluent",      # Confluent wire format: magic byte + schema id + Avro
+"schema_registry_url": "http://registry:8081",   # default envConfig.kafka_configs.kafka_schema_registry
+"avro_schema": "src/main/resources/schemas/orders_enriched.avsc",   # inline JSON or a path (local, s3a://)
+# "schema_version": "latest",          # instead: write with an existing version, register nothing
+"avro_record_name": "Order", "avro_record_namespace": "com.acme",  # generated schemas only
+"key_format": "avro_confluent",        # string (default) | avro_confluent
+"key_columns": ["order_id"]            # Avro key record; or key_expr for a single value
+```
+
+| Writer schema | Set | Registry |
+|---|---|---|
+| Generated from the DataFrame (default) | nothing | Registered under `<topic>-value` / `<topic>-key` (topic-name strategy) |
+| Supplied `.avsc` | `avro_schema` / `key_avro_schema` | Registered the same way |
+| Existing version | `schema_version` / `key_schema_version` = `latest` or a number | Downloaded; nothing registered (needs only read access) |
+
+- Registration happens once, when the query starts; the same schema again reuses its version. The registry's compatibility rule applies, and an incompatible schema stops the job at start-up with the subject name in the error.
+- Generated schemas make nullable columns `["type","null"]` unions **without a default**. Under the default BACKWARD rule, dropping a column is accepted but **adding one is rejected**. For a topic whose schema will grow, supply an `.avsc` whose fields are `["null", ...]` with `"default": null` (as `orders_enriched.avsc` does), or use `schema_version`.
+- Column names must be valid Avro names (`[A-Za-z_][A-Za-z0-9_]*`); rename others in a transform.
+- Registry basic auth is added when `envConfig.basic_auth_credentials_source` is set (user/password from `envConfig.<credentials_key>`), and a truststore from `envConfig.schema_registry_truststore_location` / `_password`.
+- `value_format: "avro"` writes plain Avro (no registry, no schema id in the message) with `avro_schema` or a generated schema; readers must be given the same schema.
+
+## Tests
+
+```bash
+mvn test -DskipTests=false                                   # all suites
+mvn test -DskipTests=false -DtagsToExclude=IntegrationTest   # without the docker stack
+```
+
+Unit suites cover the transforms, the Kafka sink's config parsing and record shaping, and the S3/file/Delta source, the file sink and the cloud credentials. `GcsSinkIntegrationSpec` needs the GCS emulator (command in the file) and is cancelled without it. `KafkaStreamSinkIntegrationSpec` (tag `IntegrationTest`) writes to the docker-compose broker and reads the topics back; it is cancelled when the broker isn't reachable and deletes the topics it creates.
+
 ## Configuration reference
 
 Pipelines are configured via a single HOCON file, passed with `config_path=...`. Top-level sections:
@@ -155,10 +393,10 @@ Pipelines are configured via a single HOCON file, passed with `config_path=...`.
 |---|---|
 | `appControlConfig` | Stop-flag file paths for external graceful shutdown |
 | `email` | SMTP settings for failure notifications (optional — skipped if `email_to_address` is blank) |
-| `envConfig` | Where to resolve secrets from (`file`, `env`, `vault`, `api`) and S3/schema-registry toggles |
-| `source` | `source_type` (`kafka`), Kafka connection/topic settings, payload format |
-| `target` | `sink_type` (`delta`), table path, checkpoint path, trigger, partitioning, write mode |
-| `transform` | A `chain` of `select` / `custom` steps applied to the source `DataFrame` |
+| `envConfig` | Where to resolve secrets from (`file`, `env`, `vault`, `api`) and S3/ADLS/GCS/schema-registry settings |
+| `source` | `source_type` (`kafka`, `s3`, `adls`, `gcs`, `file`, `delta`) and its settings |
+| `target` | `sink_type` (`delta`, `file` / `s3` / `adls` / `gcs`, `kafka`), path or topic, checkpoint path, trigger, sink-specific options |
+| `transform` | A `chain` of `select` / `custom` / `filter` / `sql` steps applied to the source `DataFrame` |
 
 See the inline comments in [`kafka2delta.conf`](src/main/resources/kafka2delta.conf) for the full set of options — most of the interesting behavior (JSON schema inference mode, SASL toggles, merge vs. insert) is driven from there.
 

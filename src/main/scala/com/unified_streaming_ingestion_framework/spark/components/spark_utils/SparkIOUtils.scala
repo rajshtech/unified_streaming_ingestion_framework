@@ -23,10 +23,16 @@ object SparkIOUtils {
 
   private def logInfo(msg: String, cause: Throwable): Unit = logger.info(msg, cause)
 
+  /**
+   * True for paths with a URI scheme (s3a://, abfss://, gs://, hdfs://, file:/...). A single letter
+   * before the colon is a Windows drive, not a scheme.
+   */
+  private[spark] def hasScheme(path: String): Boolean = path.matches("^[a-zA-Z][a-zA-Z0-9+.-]+:.*")
+
   def getPathFileSystem(path: String, hadoopConfiguration: Configuration = null): FileSystem = {
     var oPath = path
     //for window local machine
-    if (!oPath.startsWith("hdfs") && !oPath.startsWith("s3")) {
+    if (!hasScheme(oPath)) {
       oPath = s"file://${path.replace("\\", "/")}"
     }
     val filePath = new org.apache.hadoop.fs.Path(oPath)
@@ -82,7 +88,7 @@ object SparkIOUtils {
   }
 
   def applicationSeparator(path: String = null): String = {
-    if (!path.startsWith("hdfs") && !path.startsWith("s3")) {
+    if (!hasScheme(path)) {
       File.separator
     }
     else

@@ -6,7 +6,6 @@ import org.slf4j.{Logger, LoggerFactory}
 
 import scala.collection.JavaConverters.asScalaBufferConverter
 
-//TODO Transformations can be moved to common utils repo in future
 class ChainTransform(chain: List[StreamingTransform]) extends StreamingTransform {
   override def key: String = ChainTransform.KEY
 

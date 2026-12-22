@@ -16,6 +16,8 @@ object StreamingTransformFactory {
       case ChainTransform.KEY => ChainTransform(config)
       case SqlSelectTransform.KEY => SqlSelectTransform(config)
       case CustomTransform.KEY => CustomTransform(config)
+      case FilterTransform.KEY => FilterTransform(config)
+      case SqlTransform.KEY => SqlTransform(config)
       case _ => throw UnknownTransformTypeException(s"Unidentified Transform Configuration: ${_type}")
     }
   }

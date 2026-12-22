@@ -2,6 +2,7 @@ package com.unified_streaming_ingestion_framework.spark.pipelines
 
 import com.unified_streaming_ingestion_framework.spark.components.transformers.{StreamingTransform, StreamingTransformFactory}
 import com.unified_streaming_ingestion_framework.spark.components.utils.CommonUtils.{EmailNotification, GracefullyStopStreamingApplication, ShutdownHook, emailBodyMessage, getTopics, initializeShutdownHook, setS3ConfigIfRequired}
+import com.unified_streaming_ingestion_framework.spark.components.utils.CloudStorageConfig
 import com.unified_streaming_ingestion_framework.spark.components.{ConfigUtil, FileBasedConfig}
 import com.unified_streaming_ingestion_framework.spark.components.utils.CommonUtils.{EmailNotification, ShutdownHook, getTopics, initializeShutdownHook}
 import com.typesafe.config.Config
@@ -97,6 +98,7 @@ trait UnifiedStreamingManager extends FileBasedConfig {
 
     loadConfigs()
     setS3ConfigIfRequired(spark, envConfig)
+    CloudStorageConfig.configure(spark.sparkContext.hadoopConfiguration, envConfig)
   }
 
   /**
@@ -145,8 +147,18 @@ trait UnifiedStreamingManager extends FileBasedConfig {
       sinkLocation,
       emailHostName,
       fromAddress,
-      getTopics(sourceConfig, envConfig).mkString(",")
+      sourceDescription()
     )
+  }
+
+  /**
+   * What the job reads from, for notifications: the topics of a Kafka source, the path of a file/Delta source.
+   */
+  protected def sourceDescription(): String = {
+    sourceConfig.getString("source_type").toLowerCase match {
+      case "kafka" => getTopics(sourceConfig, envConfig).mkString(",")
+      case _ => sourceConfig.getStringOpt("path").getOrElse("")
+    }
   }
 
   /**
@@ -176,6 +188,9 @@ trait UnifiedStreamingManager extends FileBasedConfig {
     val sink = StreamingSinkBuilder.createSink(envConfig, sinkConfig, sourceConfig)
     sinkLocation = sink.getSinkLocation
     sink.write(df).awaitExternalTermination(shutdownHook)
+    // Only the Kafka source's listener releases this lock. Without it the JVM shutdown hook would
+    // wait forever after a non-Kafka source's query ends (e.g. trigger_once over S3 files).
+    shutdownHook.applicationLock.set(false)
   }
 
   /**
@@ -183,20 +198,26 @@ trait UnifiedStreamingManager extends FileBasedConfig {
    */
   private def handleFailure(ex: Exception): Unit = {
     logger.error("StreamLake pipeline execution failed", ex)
+    // Also print to stderr: when no SLF4J binding is on the classpath (e.g. some IDE runs)
+    // the logger is a no-op and the real cause would otherwise never be shown.
+    System.err.println(s"StreamLake pipeline execution failed: $ex")
+    ex.printStackTrace()
 
-    val topics =
-      if (sourceConfig.hasPath("topics"))
-        sourceConfig.getStringList("topics").asScala.mkString(",")
-      else if (sourceConfig.hasPath("topic_pattern"))
-        sourceConfig.getString("topic_pattern")
+    // The failure may happen before configs, email settings or the shutdown hook are set up,
+    // so every field below can still be null.
+    val topics = Option(sourceConfig).map { source =>
+      if (source.hasPath("topics")) source.getStringList("topics").asScala.mkString(",")
+      else if (source.hasPath("topic_pattern")) source.getString("topic_pattern")
+      else if (source.hasPath("path")) source.getString("path")
       else ""
+    }.getOrElse("")
 
     if (toAddress != null && toAddress.trim.nonEmpty) {
       try {
         EmailUtils.sendHtmlErrorMail(
           toAddress,
-          s"${environment.toUpperCase} - StreamLake Pipeline Failure",
-          emailBodyMessage(runtimeArgs("app_name"), topics, sinkLocation, ex.getMessage),
+          s"${Option(environment).getOrElse("").toUpperCase} - StreamLake Pipeline Failure",
+          emailBodyMessage(runtimeArgs.getOrElse("app_name", ""), topics, sinkLocation, ex.getMessage),
           emailHostName,
           fromAddress
         )
@@ -208,7 +229,7 @@ trait UnifiedStreamingManager extends FileBasedConfig {
       logger.warn("No email_to_address configured - skipping failure notification email")
     }
 
-    shutdownHook.applicationLock.set(false)
+    if (shutdownHook != null) shutdownHook.applicationLock.set(false)
     sys.exit(1)
   }
 }

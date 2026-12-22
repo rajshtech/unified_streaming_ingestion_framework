@@ -74,9 +74,11 @@ object StreamingSinkBuilder {
     logger.info(s"Sink type: $sinkType")
     sinkType.toLowerCase match {
       case "delta" => DeltalakeStreamSink(sourceConfig, sinkConfig, spark)
-      case "s3" | "kafka" | "mssql" | "mysql" | "postgresql" =>
+      case "kafka" => KafkaStreamSink(sinkConfig, envConfig)
+      case "file" | "s3" | "adls" | "gcs" => FileStreamSink(sourceConfig, sinkConfig)
+      case "mssql" | "mysql" | "postgresql" =>
         throw new UnsupportedOperationException(s"Sink type '$sinkType' is not implemented yet")
-      case _ => throw new IllegalArgumentException(s"Unknown source type: $sinkType")
+      case _ => throw new IllegalArgumentException(s"Unknown sink type: $sinkType")
     }
   }
 
