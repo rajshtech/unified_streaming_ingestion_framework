@@ -1,0 +1,143 @@
+# Unified streaming ingestion framework: design and architecture
+
+One framework jar runs every streaming pipeline; a team adds a pipeline by writing a config file, not code.
+
+To add a pipeline, see [Onboard a pipeline](onboarding.md).
+
+## Architecture at a glance
+
+```mermaid
+flowchart TB
+    config["<b>Pipeline config</b><br/>HOCON file, one per pipeline"]
+    secrets["<b>Secrets</b><br/>File, environment or Vault"]
+    registry["<b>Schema Registry</b><br/>Avro schemas for Kafka"]
+    subgraph app["Spark application (UnifiedStreamingManager)"]
+        direction LR
+        source["<b>Source</b><br/>KafkaStreamSource<br/>S3StreamSource"]
+        transform["<b>Transform (optional)</b><br/>select, custom, filter, sql, chain"]
+        sink["<b>Sink</b><br/>DeltalakeStreamSink<br/>FileStreamSink<br/>KafkaStreamSink"]
+        source --> transform --> sink
+    end
+    input["<b>Reads from</b><br/>Kafka topics<br/>Files: S3, ADLS, GCS, HDFS<br/>Delta tables"]
+    checkpoint["<b>Checkpoint</b><br/>Decides where a restart resumes"]
+    output["<b>Writes to</b><br/>Delta tables<br/>Files: S3, ADLS, GCS, HDFS<br/>Kafka topics"]
+    config --> app
+    secrets --> app
+    registry <--> app
+    input --> source
+    app <--> checkpoint
+    sink --> output
+```
+
+The application also runs a Kafka offset listener, a stop-flag check and failure emails.
+
+Each pipeline is its own Spark application running the same jar. The source, transform and sink are picked from the config by `source_type`, `type` and `sink_type`, so one pipeline’s failure or release does not touch another.
+
+## Pipeline lifecycle
+
+Every pipeline goes through the same eight steps, driven by `UnifiedStreamingManager`.
+
+1. **Parse arguments.** `config_path`, `pipeline_name` and `app_name` are required; `spark_master` is for local runs.
+2. **Load config and secrets.** The HOCON file is read, then secrets are merged into `envConfig`.
+3. **Set storage credentials.** S3, ADLS and GCS settings are applied when their `*_enabled` flag is on.
+4. **Register the shutdown hook.** It watches for a stop-flag file.
+5. **Build the source.** For Kafka, this also detects newly added topics when `auto_offset_toggle` is on, and registers the offset listener.
+6. **Apply transforms**, in the order listed.
+7. **Start the sink.** The query runs once over the available data (`trigger_once: "true"`) or every `trigger_seconds`.
+8. **Stop.** The job ends when a run-once query finishes, a stop flag appears, or a batch fails. Failures exit with code 1 and send an email if one is configured.
+
+## Components
+
+A new source, transform or sink is one class plus one line in its builder; the pipeline driver does not change.
+
+| Component | Config value | What it supports |
+| --- | --- | --- |
+| `KafkaStreamSource` | `source_type: kafka` | JSON (fixed schema, raw value, or schema inferred per batch) and Confluent Avro; topic list or pattern |
+| `S3StreamSource` | `s3`, `adls`, `gcs`, `file`, `delta` | json, csv, parquet, orc, avro, text and Delta, from any storage |
+| Transforms | `select`, `custom`, `filter`, `sql`, `chain` | Spark SQL expressions; `sql` runs a full query on the stream |
+| `DeltalakeStreamSink` | `sink_type: delta` | Append, or MERGE on key columns |
+| `FileStreamSink` | `file`, `s3`, `adls`, `gcs` | Append parquet, orc, avro, json, csv or text |
+| `KafkaStreamSink` | `sink_type: kafka` | JSON, raw copy, Avro or Confluent Avro; keys and headers |
+| `SecretsEngine` | `envConfig.file`, `env`, `vault` | Resolves secrets into `envConfig` |
+| `CloudStorageConfig` | `adls_enabled`, `gcs_enabled` | ADLS and GCS credentials; S3 is set in `CommonUtils` |
+| `KafkaLagListener` | Always on for Kafka sources | Commits processed offsets to the consumer group, for lag monitoring |
+
+## Delivery guarantees and recovery
+
+The checkpoint is the source of truth for progress. A restart resumes from it, and the last unfinished batch is run again; what that means for duplicates depends on the sink.
+
+| Sink and mode | Guarantee | After a failed batch |
+| --- | --- | --- |
+| Delta, append | Exactly once | Delta recognises a repeated batch and skips it |
+| Delta, append with `infer_schema_dynamically` | At least once | A repeated batch can add duplicate rows |
+| Delta, upsert | Repeats merge onto the same keys | No duplicates, but see the ordering limitation below |
+| Files | Exactly once for Spark readers | Other engines may also see files left by the failed batch |
+| Kafka | At least once | Messages can be sent again |
+
+- **Never share or delete a checkpoint.** One checkpoint belongs to one pipeline and one target.
+- **Consumer group offsets are for monitoring only.** Changing them does not move the pipeline.
+- **Adding a topic:** with `auto_offset_toggle: "true"`, the next restart archives the checkpoint and starts the new topic from its earliest message. Do not use this with the file sink; see [Known limitations](#known-limitations).
+
+## Security and secrets
+
+Config files name secrets but never contain them. Each `fetch_creds` entry maps a stored secret to `envConfig.<type>.<key>` at start-up.
+
+| Secret source | Use for | State |
+| --- | --- | --- |
+| `file` | Local development | Tested |
+| `env` | Containers and schedulers | Implemented, not tested |
+| `vault` | Shared environments; AppRole login from `vault_role_id` and `vault_secret_id` | Implemented, not tested |
+| `api` | — | Not implemented |
+
+| System | Authentication |
+| --- | --- |
+| Kafka | SASL PLAIN, over `SASL_SSL` or `SASL_PLAINTEXT` |
+| Schema Registry | Basic auth; optional truststore for a private CA |
+| S3 | Access key and secret key |
+| ADLS Gen2 | Account key, service principal or managed identity |
+| GCS | Service account key file, or the machine’s default credentials |
+
+Without a storage `*_enabled` flag, the cluster’s own credentials are used. List secret keys explicitly: `"keys": []` loads the whole file and passes every value to Kafka’s options.
+
+## Deployment
+
+One uber jar serves every pipeline; only the arguments differ. The runtime platform (EMR, Databricks, Kubernetes or standalone) is still to be decided.
+
+| Part | Version | Supplied by |
+| --- | --- | --- |
+| Spark | 3.5.2, Scala 2.12.18 | Cluster |
+| Java | 17 (tested) | Cluster |
+| Delta Lake | 3.2.0 | Cluster or `--packages` |
+| Hadoop, `hadoop-aws`, `hadoop-azure` | 3.3.4 | Cluster, `--packages` or `--jars` |
+| GCS connector | hadoop3-2.2.36, shaded | Cluster or `--jars` |
+| Kafka and Avro libraries | Kafka clients 3.6.1, Confluent 7.7.3 | Uber jar |
+
+- **Continuous pipelines** run as long-lived jobs that the platform restarts on failure.
+- **Run-once pipelines** are started by a scheduler and exit when they have caught up.
+- Outside local runs, the cluster must set `spark.sql.extensions` and `spark.sql.catalog.spark_catalog` for Delta; the framework sets them only when `spark_master` is passed.
+
+## Design decisions
+
+| Decision | What it gives | What it costs |
+| --- | --- | --- |
+| Pipelines are config, not code | Teams onboard without Scala; one code path to test | Unknown or misspelled keys are ignored today |
+| One Spark application per pipeline | Failures, releases and sizing stay separate | More running applications than a shared job |
+| Spark checkpoint owns progress; Kafka offsets are a copy | Restarts are consistent with the sink | Offsets cannot be rewound from Kafka tools |
+| Storage is chosen by the path alone | One Delta sink and one file sink cover S3, ADLS and GCS | Connectors must match the cluster’s Hadoop version |
+| File sink only appends | Simple, and readable by any engine | Upserts need Delta |
+| Spark, Hadoop, Delta and cloud connectors are supplied by the cluster | Fewer version clashes | Each cluster must provide the right versions |
+
+## Known limitations
+
+The framework is a working prototype. The first four rows can lose or corrupt data and should be fixed before production.
+
+| Limitation | Effect | Until it is fixed |
+| --- | --- | --- |
+| File sink with a new checkpoint on an existing target | New batches are silently skipped until their number passes the old ones (confirmed by test) | Keep `auto_offset_toggle` off; use a new `target_path` with any new checkpoint |
+| Upsert has no ordering | When a key repeats in a batch, an arbitrary row wins | Use append, and pick the latest row when reading |
+| Malformed JSON becomes a row of NULLs | Bad rows reach the table; no dead-letter output | Filter on a required column |
+| `failOnDataLoss` defaults to `false` | Messages expired from Kafka before being read are skipped without an error | Set `failOnDataLoss: "true"` in `source` |
+| Config is not validated | A misspelled key is ignored; an unreadable config file exits with code 0 | Check the start-up log on the first run |
+| Kafka auth is SASL PLAIN only | No SCRAM, mTLS or IAM; `kafka_ssl_enabled` must be `"true"` | — |
+| Avro uses the first topic’s schema | Other topics in the same pipeline may fail to decode | One Avro topic per pipeline |
+| Cloud testing is incomplete | GCS was tested on an emulator; ADLS has not written to a real account | Test on a real account first |
