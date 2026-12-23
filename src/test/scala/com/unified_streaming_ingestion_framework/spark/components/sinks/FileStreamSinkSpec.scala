@@ -45,6 +45,23 @@ class FileStreamSinkSpec extends AnyFunSuite with Matchers with SparkTestSession
     spark.read.parquet(s"$path/data").select("order_id").as[String].collect().sorted shouldBe Array("o1", "o2", "o3", "o4", "o5")
   }
 
+  test("a new checkpoint on an existing target is refused, because Spark would silently skip the data") {
+    val path = tempPath("reset")
+    def check(extra: String = "", checkpoint: String = "_checkpoint"): Unit = FileStreamSink.validateCheckpoint(ConfigFactory.parseString(
+      s"""{ "sink_type": "file", "target_path": "$path/data", "checkpoint_path": "$path/$checkpoint" $extra }"""), spark.sparkContext.hadoopConfiguration)
+
+    noException should be thrownBy check() // first run: neither exists
+    val stream = memoryStream(Orders.sample: _*)
+    run(stream.toDF(), sink(target("parquet", path)))
+    noException should be thrownBy check() // normal restart
+    the[IllegalArgumentException] thrownBy check(checkpoint = "_new") should have message
+      s"requirement failed: target_path $path/data already contains batch 0, but checkpoint_path $path/_new is new. " +
+        "Spark would silently skip new data. Restore the original checkpoint, or use a new target_path with a new checkpoint"
+    (the[IllegalArgumentException] thrownBy check(""", "auto_offset_toggle": "true"""")).getMessage should include("auto_offset_toggle")
+    noException should be thrownBy FileStreamSink.validateCheckpoint(
+      ConfigFactory.parseString("""{ "sink_type": "delta", "auto_offset_toggle": "true" }"""), spark.sparkContext.hadoopConfiguration)
+  }
+
   test("config validation: delta, unknown format, upsert, dynamic schema inference") {
     def error(body: => FileStreamSink): String = the[IllegalArgumentException].thrownBy(body).getMessage
     error(sink(target("delta", "/x"))) should include("sink_type \"delta\"")

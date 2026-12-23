@@ -34,6 +34,7 @@ Source, transform, and sink types are each resolved through a small factory/buil
 |---|---|
 | Kafka source (Avro via Schema Registry, or JSON — value-as-string / struct-with-explicit-schema) | ✅ Implemented |
 | S3 / file / Delta source (json, csv, parquet, orc, avro, text, delta) | ✅ Implemented |
+| REST API source (JSON over GET; login, paging, retries, rate limits, quarantine, incremental loads) | ✅ Implemented |
 | Delta Lake sink (insert and merge/upsert) | ✅ Implemented |
 | Kafka sink (JSON, raw passthrough, Avro / Confluent Avro with Schema Registry, keys, headers, SASL) | ✅ Implemented |
 | `select` / `custom` / `filter` / `sql` / `chain` transforms | ✅ Implemented |
@@ -64,7 +65,8 @@ Unimplemented sink/source types fail fast with a clear `UnsupportedOperationExce
 src/main/scala/.../spark/
 ├── pipelines/            # Entry point: UnifiedStreamingManager, StreamingPipelineController
 └── components/
-    ├── sources/          # StreamingSource + StreamingSourceBuilder, KafkaStreamSource
+    ├── sources/          # StreamingSource + StreamingSourceBuilder, KafkaStreamSource, ApiStreamSource
+    │   └── api/          # API client, logins, paging, staging, quarantine
     ├── sinks/             # StreamingSink + StreamingSinkBuilder, Delta/File/Kafka sinks
     ├── transformers/      # StreamingTransform + StreamingTransformFactory, Chain/SqlSelect/Custom
     ├── secret_manager/    # SecretsEngine + File/Env/Vault/Https IO clients
@@ -204,6 +206,11 @@ They need `SPARK_HOME` pointing at Spark **3.5.x** (Delta 3.2 does not run on 3.
 | `kafka_json_sliding_window_upsert_delta_s3.conf` | JSON → 10-minute windows every 5 minutes → Delta on S3, MERGE | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
 | `kafka_json_session_window_to_kafka.conf` | JSON → session windows → Kafka `orders_sessions` | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
 | `s3_json_tumbling_window_to_parquet_s3.conf` | JSON files under `s3a://lake/landing/orders_windows/` → tumbling windows → Parquet on S3 | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
+| `api_breweries_to_parquet_s3.conf` | Open Brewery DB, page numbers → Parquet on S3 | ✅ Works against the real API |
+| `api_characters_to_delta_s3.conf` | Rick and Morty API, next-page URLs → Delta on S3, MERGE | ✅ Works against the real API |
+| `api_wikipedia_to_kafka.conf` | Wikipedia, cursor → Kafka `wikipedia_pages` | ✅ Works against the real API |
+| `api_github_issues_to_kafka.conf` | GitHub issues, `Link` header, incremental → Kafka `github_issues` | ✅ Works without a login; the second run loads only changes. The optional token has not been tried |
+| `api_asteroids_to_delta_s3.conf` | NASA near-Earth objects, API key, limited requests per run → Delta on S3, MERGE | ✅ Works with NASA's `DEMO_KEY`; each run continues where the last one stopped |
 
 To drop a file into the local S3 landing path: `curl -F "file=@scripts/local/data/orders_batch1.jsonl" http://localhost:8888/buckets/lake/landing/orders/`. Read a topic back with `docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --consumer.config /tmp/client.properties --topic <topic> --from-beginning` (after any helper script has written `/tmp/client.properties`).
 
@@ -356,6 +363,79 @@ For aggregations written in SQL, put a `watermark` step (`event_time_column`, `w
 
 File streams need a schema. Without `schema`, it is inferred once at start-up from the files already at `path` (start-up fails with a hint if the path is empty). Delta and text sources don't need one. S3 credentials come from `envConfig.s3_enabled` / `envConfig.s3.*`, as for the Delta sink.
 
+## Setting up an API source
+
+Loads JSON from any REST API that answers GET requests. A new API is a new config file, not new code.
+
+```hocon
+"envConfig": {
+  "file": { "fetch_creds": [ { "type": "orders_api", "path": "src/main/resources/config_secrets", "keys": ["api_key:orders_api_key"] } ] }
+},
+"source": {
+  "source_type": "api",
+  "base_url": "https://api.example.com",
+  "endpoint": "/v1/orders",
+  "query_params": { "status": "all" },
+  "record_path": "/data/items",        # where the records are in the response; omit if the response is the list
+  "schema": "id STRING, amount DOUBLE, updated_at TIMESTAMP",
+  "required_fields": ["/id"],
+  "auth": { "type": "api_key", "credentials": "orders_api", "in": "header", "name": "X-API-Key" },
+  "pagination": { "type": "cursor", "cursor_path": "/meta/next", "cursor_param": "cursor", "page_size_param": "limit", "page_size": "200" },
+  "incremental": { "field": "/updated_at", "param": "updated_since", "initial_value": "2026-01-01T00:00:00Z", "lookback": "10 minutes" },
+  "rate_limit": { "requests_per_second": "5", "burst": "10", "max_requests_per_run": "1000" },
+  "retry": { "max_attempts": "6", "initial_delay": "1 second", "max_delay": "2 minutes", "max_wait": "5 minutes" },
+  "quarantine": { "path": "s3a://lake/quarantine/orders_api", "max_percent": "10" },
+  "poll_interval": "5 minutes"         # time between loads when trigger_once is "false"
+}
+```
+
+Only `source_type`, `base_url` and `endpoint` are required. The output columns are `value` (the record as JSON text), `endpoint`, `page`, `record_index`, `fetched_at`, and `recordValue` (the parsed record) when `schema` is set.
+
+**Login (`auth.type`).** The secrets come from `envConfig.<credentials>`. Any name works except `api`, which is reserved.
+
+| Type | Secrets | Other settings |
+|---|---|---|
+| `none` (default) | | |
+| `api_key` | `api_key` | `name`; `in`: `header` (default) or `query`; optional `prefix`, for example `"Token "` |
+| `basic` | `username`, `password` | |
+| `bearer` | `token` | |
+| `oauth2_client_credentials` | `client_id`, `client_secret` | `token_url`; optional `scope`; `client_auth`: `body` (default) or `basic` |
+
+**Paging (`pagination.type`).** `page_size_param` and `page_size` work with all of them.
+
+| Type | Settings | Ends when |
+|---|---|---|
+| `none` (default) | | After one request |
+| `page` | `page_param`, `start_page`; optional `total_pages_path` | The last page is reached, or a page is empty |
+| `offset` | `offset_param`, `start_offset` | A page is empty |
+| `cursor` | `cursor_path`, `cursor_param`; optional `initial_cursor`, `stop_on_empty` | The response has no cursor |
+| `next_url` | `next_url_path` | The response has no next URL |
+| `link_header` | | The `Link` header has no `rel="next"` |
+
+`has_more_path` points to a true/false field, for `page`, `offset` and `cursor`. `end_on_status: ["404"]` is for APIs that answer past the last page with an error. `max_pages` (default 100,000) stops a load that never ends.
+
+**When something fails**
+
+| Problem | What happens |
+|---|---|
+| Timeout, connection error, 408, 425, 500, 502, 503, 504, or a response that is not JSON | Retried with growing, randomised waits, up to `max_attempts`; then the job stops and keeps its position |
+| 429, or 403 with a used-up quota | Waits as long as the API asks, and halves the request rate for a while. If the wait is longer than `max_wait`, the position is saved: a run-once job ends normally, a continuous job carries on later |
+| 401 | One new OAuth2 token is requested; other logins stop the job |
+| Other 4xx | The job stops at once |
+| A record does not match `schema`, or lacks a `required_fields` value | Goes to quarantine and the load continues. Without `quarantine.path`, the job stops |
+| More than `max_percent` of a batch is bad (and at least `min_count`, default 10) | The job stops, because the API's format has probably changed |
+
+Quarantine files are JSON lines under `<path>/reason=<reason>/date=<date>/`, with the record, the reason and the URL. With `on_request_failure: "quarantine"`, a page that keeps failing is recorded there and skipped. This is only allowed for `page` and `offset`, because the other styles need each response to find the next page. Read quarantine with `spark.read.json`; nothing deletes these files.
+
+**Good to know**
+
+- **Use a Delta upsert unless each load is meant to be a full copy.** Without `incremental`, every load reads the whole API again. With it, records inside the `lookback` are loaded again.
+- **Sort incremental loads newest first** if the API lets you. If records change while pages are being read, oldest first can shift one past a page boundary and miss it.
+- **Deleted records are not noticed**, unless the API reports them.
+- Links and redirects to another host are refused, so the login never leaves `base_url`. HTTP without TLS is refused when a login is set.
+- Secrets are removed from logs, error messages, the checkpoint, quarantine and the loaded records.
+- Requests are made one at a time from the Spark driver. POST, XML and CSV are not supported yet.
+
 ## Setting up a file sink
 
 ```hocon
@@ -371,6 +451,8 @@ File streams need a schema. Without `schema`, it is inferred once at start-up fr
 ```
 
 Append only: use `sink_type: "delta"` for upserts, and for `infer_schema_dynamically`. Spark tracks committed files in `<target_path>/_spark_metadata`; Spark readers use it to skip files from failed batches, but other engines don't. Every micro-batch writes at least one file per partition, so choose `trigger_seconds` accordingly.
+
+A file target must keep its checkpoint. With a new one, Spark would silently skip new data, so the job refuses to start; `auto_offset_toggle: "true"` is refused for the same reason. To reload, use a new `target_path` and a new `checkpoint_path`.
 
 ## Cloud storage: S3, ADLS Gen2, GCS
 
@@ -442,7 +524,7 @@ mvn test -DskipTests=false                                   # all suites
 mvn test -DskipTests=false -DtagsToExclude=IntegrationTest   # without the docker stack
 ```
 
-Unit suites cover the transforms, the Kafka sink's config parsing and record shaping, and the S3/file/Delta source, the file sink and the cloud credentials. `GcsSinkIntegrationSpec` needs the GCS emulator (command in the file) and is cancelled without it. `KafkaStreamSinkIntegrationSpec` (tag `IntegrationTest`) writes to the docker-compose broker and reads the topics back; it is cancelled when the broker isn't reachable and deletes the topics it creates.
+Unit suites cover the transforms, the Kafka sink's config parsing and record shaping, the S3/file/Delta source, the API source (against a local test server), the file sink and the cloud credentials. `GcsSinkIntegrationSpec` needs the GCS emulator (command in the file) and is cancelled without it. `KafkaStreamSinkIntegrationSpec` (tag `IntegrationTest`) writes to the docker-compose broker and reads the topics back; it is cancelled when the broker isn't reachable and deletes the topics it creates.
 
 ## Configuration reference
 
@@ -453,7 +535,7 @@ Pipelines are configured via a single HOCON file, passed with `config_path=...`.
 | `appControlConfig` | Stop-flag file paths for external graceful shutdown |
 | `email` | SMTP settings for failure notifications (optional — skipped if `email_to_address` is blank) |
 | `envConfig` | Where to resolve secrets from (`file`, `env`, `vault`, `api`) and S3/ADLS/GCS/schema-registry settings |
-| `source` | `source_type` (`kafka`, `s3`, `adls`, `gcs`, `file`, `delta`) and its settings |
+| `source` | `source_type` (`kafka`, `s3`, `adls`, `gcs`, `file`, `delta`, `api`) and its settings |
 | `target` | `sink_type` (`delta`, `file` / `s3` / `adls` / `gcs`, `kafka`), path or topic, checkpoint path, trigger, sink-specific options |
 | `transform` | A `chain` of `select` / `custom` / `filter` / `sql` / `watermark` / `window` steps applied to the source `DataFrame` |
 

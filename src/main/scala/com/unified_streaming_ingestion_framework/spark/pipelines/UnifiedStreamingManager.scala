@@ -9,7 +9,7 @@ import com.typesafe.config.Config
 import com.unified_streaming_ingestion_framework.spark.components.FileBasedConfig
 import com.unified_streaming_ingestion_framework.spark.components.listeners.LateDataListener
 import com.unified_streaming_ingestion_framework.spark.components.secret_manager.SecretsEngine
-import com.unified_streaming_ingestion_framework.spark.components.sinks.StreamingSinkBuilder
+import com.unified_streaming_ingestion_framework.spark.components.sinks.{FileStreamSink, StreamingSinkBuilder}
 import com.unified_streaming_ingestion_framework.spark.components.sources.StreamingSourceBuilder
 import com.unified_streaming_ingestion_framework.spark.components.spark_utils.EmailUtils
 import org.apache.spark.sql.{DataFrame, SparkSession}
@@ -51,6 +51,7 @@ trait UnifiedStreamingManager extends FileBasedConfig {
       initializeMonitoring()
       if (config.hasPath("transform"))
         WindowTransform.validatePipeline(config.getConfig("transform"), sourceConfig, sinkConfig)
+      FileStreamSink.validateCheckpoint(sinkConfig, spark.sparkContext.hadoopConfiguration)
 
       val inputDf = readStream()
       val processedDf = applyTransformations(inputDf)
@@ -161,6 +162,7 @@ trait UnifiedStreamingManager extends FileBasedConfig {
   protected def sourceDescription(): String = {
     sourceConfig.getString("source_type").toLowerCase match {
       case "kafka" => getTopics(sourceConfig, envConfig).mkString(",")
+      case "api" => sourceConfig.getString("base_url") + sourceConfig.getString("endpoint")
       case _ => sourceConfig.getStringOpt("path").getOrElse("")
     }
   }
@@ -213,6 +215,7 @@ trait UnifiedStreamingManager extends FileBasedConfig {
       if (source.hasPath("topics")) source.getStringList("topics").asScala.mkString(",")
       else if (source.hasPath("topic_pattern")) source.getString("topic_pattern")
       else if (source.hasPath("path")) source.getString("path")
+      else if (source.hasPath("base_url")) source.getString("base_url")
       else ""
     }.getOrElse("")
 

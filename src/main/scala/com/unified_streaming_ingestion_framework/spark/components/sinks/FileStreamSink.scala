@@ -3,10 +3,13 @@ package com.unified_streaming_ingestion_framework.spark.components.sinks
 import com.typesafe.config.Config
 import com.unified_streaming_ingestion_framework.spark.components.ConfigUtil
 import com.unified_streaming_ingestion_framework.spark.components.utils.CommonUtils.getReadOrWriteStreamOptions
+import org.apache.hadoop.conf.Configuration
+import org.apache.hadoop.fs.Path
 import org.apache.spark.sql.DataFrame
 import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
 import org.slf4j.{Logger, LoggerFactory}
 
+import java.io.FileNotFoundException
 import scala.concurrent.duration.SECONDS
 
 /**
@@ -15,6 +18,9 @@ import scala.concurrent.duration.SECONDS
  *
  * Spark records the files of each committed batch in `<target_path>/_spark_metadata`; Spark readers use it
  * to ignore files left behind by failed batches. Upserts need Delta (sink_type "delta").
+ *
+ * That log also makes Spark skip any batch number it already holds, so a target must keep its checkpoint:
+ * see [[FileStreamSink.validateCheckpoint]].
  *
  * Config (the `target` block):
  * {{{
@@ -57,6 +63,39 @@ class FileStreamSink(
 }
 
 object FileStreamSink {
+
+  val sinkTypes: Set[String] = Set("file", "s3", "adls", "gcs")
+
+  /**
+   * Fails if the target already holds batches that the checkpoint does not know. Batch numbers restart with a new
+   * checkpoint, and Spark silently skips numbers found in `<target_path>/_spark_metadata`, so new data would be lost.
+   * Must run before the source is created, because auto_offset_toggle replaces the checkpoint at that point.
+   */
+  def validateCheckpoint(sinkConfig: Config, hadoopConf: Configuration): Unit =
+    if (sinkTypes.contains(sinkConfig.getString("sink_type").trim.toLowerCase)) {
+      require(!sinkConfig.getStringOpt("auto_offset_toggle").exists(_.trim.equalsIgnoreCase("true")),
+        "auto_offset_toggle must be \"false\" with a file target: it replaces the checkpoint, and Spark would then " +
+          "silently skip new data. To add a topic, use a new target_path and checkpoint_path, or a Delta target")
+
+      val (target, checkpoint) = (sinkConfig.getString("target_path"), sinkConfig.getString("checkpoint_path"))
+      val written = latestBatch(s"$target/_spark_metadata", hadoopConf)
+      val planned = latestBatch(s"$checkpoint/offsets", hadoopConf)
+      require(written <= planned,
+        s"target_path $target already contains batch $written, but checkpoint_path $checkpoint " +
+          (if (planned < 0) "is new" else s"has only reached batch $planned") +
+          ". Spark would silently skip new data. Restore the original checkpoint, or use a new target_path with a new checkpoint")
+    }
+
+  /** Highest batch number in a Spark metadata log directory ("7", "9.compact"), or -1. */
+  private def latestBatch(directory: String, hadoopConf: Configuration): Long = {
+    val path = new Path(directory)
+    try {
+      path.getFileSystem(hadoopConf).listStatus(path).map(_.getPath.getName.stripSuffix(".compact"))
+        .filter(name => name.nonEmpty && name.forall(_.isDigit)).map(_.toLong).foldLeft(-1L)(math.max)
+    } catch {
+      case _: FileNotFoundException => -1L
+    }
+  }
 
   val supportedFormats: Set[String] = Set("parquet", "orc", "avro", "json", "csv", "text")
 

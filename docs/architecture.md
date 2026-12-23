@@ -13,12 +13,12 @@ flowchart TB
     registry["<b>Schema Registry</b><br/>Avro schemas for Kafka"]
     subgraph app["Spark application (UnifiedStreamingManager)"]
         direction LR
-        source["<b>Source</b><br/>KafkaStreamSource<br/>S3StreamSource"]
+        source["<b>Source</b><br/>KafkaStreamSource<br/>S3StreamSource<br/>ApiStreamSource"]
         transform["<b>Transform (optional)</b><br/>select, custom, filter, sql,<br/>watermark, window, chain"]
         sink["<b>Sink</b><br/>DeltalakeStreamSink<br/>FileStreamSink<br/>KafkaStreamSink"]
         source --> transform --> sink
     end
-    input["<b>Reads from</b><br/>Kafka topics<br/>Files: S3, ADLS, GCS, HDFS<br/>Delta tables"]
+    input["<b>Reads from</b><br/>Kafka topics<br/>Files: S3, ADLS, GCS, HDFS<br/>Delta tables<br/>REST APIs"]
     checkpoint["<b>Checkpoint</b><br/>Decides where a restart resumes"]
     output["<b>Writes to</b><br/>Delta tables<br/>Files: S3, ADLS, GCS, HDFS<br/>Kafka topics"]
     config --> app
@@ -42,6 +42,7 @@ Any source can feed any target; the config picks one of each.
 | **Kafka** (JSON, Avro) | Tested | Tested | Tested |
 | **Files** (json, csv, parquet, orc, avro, text) | Tested | Tested | Tested |
 | **Delta table** | Supported, not tested | Supported, not tested | Tested |
+| **REST API** (JSON) | Tested | Tested | Tested |
 
 "Tested" means the route has run with at least one format, on the local stack or in the automated tests. Files and Delta tables can be on S3, ADLS, GCS, HDFS or local disk. S3 was tested on a local S3-compatible store and GCS on an emulator; ADLS has not been tested on a real account.
 
@@ -56,7 +57,7 @@ Each template in `src/main/resources/pipelines/` is a complete config to copy.
 | Kafka JSON, schema inferred per batch → Delta | `local/kafka_json_dynamic_to_delta_s3.conf` | Tested |
 | Kafka JSON → Delta, upsert | `local/kafka_json_upsert_delta_s3.conf` | Runs; see [Known limitations](#known-limitations) |
 | Kafka Avro → Delta | `local/kafka_avro_to_delta_s3.conf` | Tested |
-| Kafka JSON → Parquet | `local/kafka_json_to_parquet_s3.conf` | Tested; turn `auto_offset_toggle` off |
+| Kafka JSON → Parquet | `local/kafka_json_to_parquet_s3.conf` | Tested |
 | Kafka JSON → Kafka, filtered and enriched | `local/kafka_json_to_kafka.conf` | Tested |
 | Kafka JSON → Kafka Avro | `local/kafka_json_to_kafka_avro.conf` | Tested |
 | Kafka → Kafka, exact copy | `local/kafka_to_kafka_mirror.conf` | Tested |
@@ -68,7 +69,14 @@ Each template in `src/main/resources/pipelines/` is a complete config to copy.
 | Kafka JSON → session windows → Kafka | `local/kafka_json_session_window_to_kafka.conf` | Tested |
 | JSON files → tumbling windows → Parquet | `local/s3_json_tumbling_window_to_parquet_s3.conf` | Tested |
 | Kafka JSON → Delta on ADLS | `cloud/kafka_json_to_delta_adls.conf` | Not run on a real account |
-| Kafka JSON → Parquet on GCS | `cloud/kafka_json_to_parquet_gcs.conf` | Sink tested on an emulator; turn `auto_offset_toggle` off |
+| Kafka JSON → Parquet on GCS | `cloud/kafka_json_to_parquet_gcs.conf` | Sink tested on an emulator |
+| API, page numbers → Parquet | `local/api_breweries_to_parquet_s3.conf` | Tested on the real API |
+| API, next-page URLs → Delta, upsert | `local/api_characters_to_delta_s3.conf` | Tested on the real API |
+| API, cursor → Kafka | `local/api_wikipedia_to_kafka.conf` | Tested on the real API |
+| API, `Link` header, incremental → Kafka | `local/api_github_issues_to_kafka.conf` | Tested on the real API, without a login |
+| API with a key → Delta, upsert | `local/api_asteroids_to_delta_s3.conf` | Tested on the real API |
+| API, offset, incremental → Delta on ADLS, upsert | `cloud/api_earthquakes_to_delta_adls.conf` | Tested on the real API with S3 as the target; not on a real Azure account |
+| API, page numbers → Parquet on GCS | `cloud/api_breweries_to_parquet_gcs.conf` | Tested on the real API with a GCS emulator |
 
 ## Supported features
 
@@ -76,6 +84,7 @@ Each template in `src/main/resources/pipelines/` is a complete config to copy.
 | --- | --- |
 | Kafka source | Topic list or name pattern; JSON with a fixed schema, as raw text, or inferred per batch; Confluent Avro; start position; maximum messages per batch; minimum Spark partitions |
 | File and Delta source | New files or rows picked up as they arrive; schema given or inferred at start-up; files per batch |
+| API source | API key, basic, bearer or OAuth2 login; six paging styles; full or incremental loads; retries, rate limits and throttling; quarantine for bad records |
 | Transforms | Select, derived columns, filters, full SQL, and chains of these |
 | Late data and windows | Watermarks; tumbling, sliding and session windows; a log of rows dropped for being too late |
 | Delta target | Append, with new columns added automatically; upsert (MERGE) on key columns; partitioning |
@@ -86,7 +95,7 @@ Each template in `src/main/resources/pipelines/` is a complete config to copy.
 | Security | Kafka SASL PLAIN over TLS; Schema Registry basic auth; S3, ADLS and GCS credentials; secrets from a file, environment variables or Vault |
 | Operations | Stop flag for a clean shutdown; failure emails; offsets committed to a consumer group for lag monitoring |
 
-**Not supported yet:** SQL database targets, joining two streams, a dead-letter output for bad records, Kafka SCRAM, mTLS or IAM login, and secrets from an HTTP API.
+**Not supported yet:** SQL database targets, joining two streams, a dead-letter output for bad Kafka messages and files, Kafka SCRAM, mTLS or IAM login, and secrets from an HTTP API.
 
 ## Pipeline lifecycle
 
@@ -109,6 +118,7 @@ A new source, transform or sink is one class plus one line in its builder; the p
 | --- | --- | --- |
 | `KafkaStreamSource` | `source_type: kafka` | JSON (fixed schema, raw value, or schema inferred per batch) and Confluent Avro; topic list or pattern |
 | `S3StreamSource` | `s3`, `adls`, `gcs`, `file`, `delta` | json, csv, parquet, orc, avro, text and Delta, from any storage |
+| `ApiStreamSource` | `source_type: api` | JSON from REST APIs; see [API source](#api-source) |
 | Transforms | `select`, `custom`, `filter`, `sql`, `chain` | Spark SQL expressions; `sql` runs a full query on the stream |
 | `WatermarkTransform`, `WindowTransform` | `watermark`, `window` | Late data; tumbling, sliding and session windows |
 | `LateDataListener` | Always on | Logs how many rows were dropped for arriving too late |
@@ -133,7 +143,39 @@ The checkpoint is the source of truth for progress. A restart resumes from it, a
 
 - **Never share or delete a checkpoint.** One checkpoint belongs to one pipeline and one target.
 - **Consumer group offsets are for monitoring only.** Changing them does not move the pipeline.
-- **Adding a topic:** with `auto_offset_toggle: "true"`, the next restart archives the checkpoint and starts the new topic from its earliest message. Do not use this with the file sink; see [Known limitations](#known-limitations).
+- **Adding a topic:** with `auto_offset_toggle: "true"`, the next restart archives the checkpoint and starts the new topic from its earliest message. The file sink refuses this setting, because Spark would silently skip new data.
+
+## API source
+
+The Spark driver calls the API and saves each batch of records under the checkpoint. Executors then read the saved files, never the API. Settings are in the [README](../README.md#setting-up-an-api-source).
+
+```mermaid
+flowchart LR
+    api["REST API"]
+    subgraph driver["Spark driver"]
+        direction LR
+        client["<b>ApiClient</b><br/>login, rate limit,<br/>retries"]
+        fetcher["<b>ApiFetcher</b><br/>paging, record checks"]
+        client --> fetcher
+    end
+    staged["<b>Staged batch</b><br/>under the checkpoint"]
+    bad["<b>Quarantine</b><br/>bad records, by reason"]
+    rest["Executors:<br/>transforms and sink"]
+    api --> client
+    fetcher --> staged --> rest
+    fetcher --> bad
+```
+
+| Decision | Reason |
+| --- | --- |
+| Records are staged before Spark sees them | An API can answer differently the second time. A repeated batch reads the staged copy, so the guarantees of each sink still hold |
+| Only the driver calls the API | One place keeps the rate limit; the cost is that one page is requested at a time |
+| The checkpoint stores the next page and the newest change loaded | A restart continues mid-load. The newest change only moves forward when a load is complete, so an interrupted load misses nothing |
+| A request that keeps failing stops the job by default | Skipping it would lose data silently, and with cursors everything after it |
+| Bad records are quarantined, up to a limit | One bad record should not stop a pipeline, but a changed format should |
+| Secrets stay in driver memory and are removed from stored URLs, records and errors | Some APIs send the caller's key back in their links |
+
+A stop in the middle of a batch discards that batch and requests its pages again. Lower `max_pages_per_batch` (default 100) to repeat less.
 
 ## Late data and windows
 
@@ -164,6 +206,7 @@ Config files name secrets but never contain them. Each `fetch_creds` entry maps 
 | S3 | Access key and secret key |
 | ADLS Gen2 | Account key, service principal or managed identity |
 | GCS | Service account key file, or the machine’s default credentials |
+| REST APIs | API key, basic, bearer token or OAuth2 client credentials |
 
 Without a storage `*_enabled` flag, the cluster’s own credentials are used. List secret keys explicitly: `"keys": []` loads the whole file and passes every value to Kafka’s options.
 
@@ -197,15 +240,15 @@ One uber jar serves every pipeline; only the arguments differ. The runtime platf
 
 ## Known limitations
 
-The framework is a working prototype. The first four rows can lose or corrupt data and should be fixed before production.
+The framework is a working prototype. The first three rows can lose or corrupt data and should be fixed before production.
 
 | Limitation | Effect | Until it is fixed |
 | --- | --- | --- |
-| File sink with a new checkpoint on an existing target | New batches are silently skipped until their number passes the old ones (confirmed by test) | Keep `auto_offset_toggle` off; use a new `target_path` with any new checkpoint |
 | Upsert has no ordering | When a key repeats in a batch, an arbitrary row wins | Use append, and pick the latest row when reading |
 | Malformed JSON becomes a row of NULLs | Bad rows reach the table; no dead-letter output | Filter on a required column |
 | `failOnDataLoss` defaults to `false` | Messages expired from Kafka before being read are skipped without an error | Set `failOnDataLoss: "true"` in `source` |
 | Config is not validated | A misspelled key is ignored; an unreadable config file exits with code 0 | Check the start-up log on the first run |
 | Kafka auth is SASL PLAIN only | No SCRAM, mTLS or IAM; `kafka_ssl_enabled` must be `"true"` | — |
+| API source is GET and JSON only, one request at a time | No POST, XML or CSV; large APIs load slowly | Raise `page_size` |
 | Avro uses the first topic’s schema | Other topics in the same pipeline may fail to decode | One Avro topic per pipeline |
 | Cloud testing is incomplete | GCS was tested on an emulator; ADLS has not written to a real account | Test on a real account first |

@@ -3,7 +3,7 @@
     <option name="INCLUDE_PROVIDED_SCOPE" value="true" />
     <option name="MAIN_CLASS_NAME" value="com.unified_streaming_ingestion_framework.spark.pipelines.StreamingPipelineController" />
     <module name="unified_streaming_ingestion_framework" />
-    <option name="PROGRAM_PARAMETERS" value="config_path=src/main/resources/pipelines/local/kafka_avro_to_delta_s3.conf pipeline_name=orders_json_delta app_name=ide spark_master=local[*]" />
+    <option name="PROGRAM_PARAMETERS" value="config_path=src/main/resources/pipelines/local/api_characters_to_delta_s3.conf pipeline_name=orders_json_delta app_name=ide spark_master=local[*]" />
     <option name="VM_PARAMETERS" value="--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED" />
     <method v="2">
       <option name="Make" enabled="true" />

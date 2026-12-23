@@ -25,9 +25,9 @@ Copy the closest config from `src/main/resources/pipelines/` and rename it after
 | Kafka JSON → Delta, append | `local/kafka_json_to_delta_s3.conf` |
 | Kafka JSON → Delta, upsert | `local/kafka_json_upsert_delta_s3.conf` |
 | Kafka Avro → Delta | `local/kafka_avro_to_delta_s3.conf` |
-| Kafka JSON → Parquet | `local/kafka_json_to_parquet_s3.conf` (set `auto_offset_toggle` to `"false"`) |
+| Kafka JSON → Parquet | `local/kafka_json_to_parquet_s3.conf` |
 | Kafka JSON → Delta on ADLS | `cloud/kafka_json_to_delta_adls.conf` |
-| Kafka JSON → Parquet on GCS | `cloud/kafka_json_to_parquet_gcs.conf` (set `auto_offset_toggle` to `"false"`) |
+| Kafka JSON → Parquet on GCS | `cloud/kafka_json_to_parquet_gcs.conf` |
 | Kafka → Kafka, filtered or converted | `local/kafka_json_to_kafka.conf` |
 | Kafka → Kafka, exact copy | `local/kafka_to_kafka_mirror.conf` |
 | Files → Kafka | `local/s3_json_to_kafka.conf` |
@@ -36,6 +36,13 @@ Copy the closest config from `src/main/resources/pipelines/` and rename it after
 | Kafka JSON → sliding windows → Delta, upsert | `local/kafka_json_sliding_window_upsert_delta_s3.conf` |
 | Kafka JSON → session windows → Kafka | `local/kafka_json_session_window_to_kafka.conf` |
 | Files → tumbling windows → Parquet | `local/s3_json_tumbling_window_to_parquet_s3.conf` |
+| API → Kafka | `local/api_wikipedia_to_kafka.conf`; only changes: `local/api_github_issues_to_kafka.conf` |
+| API → Delta, upsert | `local/api_characters_to_delta_s3.conf`; with an API key: `local/api_asteroids_to_delta_s3.conf` |
+| API → Parquet | `local/api_breweries_to_parquet_s3.conf` |
+| API → Delta on ADLS | `cloud/api_earthquakes_to_delta_adls.conf` |
+| API → Parquet on GCS | `cloud/api_breweries_to_parquet_gcs.conf` |
+
+For a new API, find these in its documentation first: how to log in, how paging works, where the records are in the response, the request limit, and whether it can return only what changed. Each one is a setting in the [README](../README.md#setting-up-an-api-source).
 
 ## Step 2: Write the config
 
@@ -107,6 +114,7 @@ Locally, copy `config_secrets.example` to `config_secrets` and fill it in; git i
 | `s3` | `access_key`, `secret_key`, `endpoint` | S3 paths |
 | `adls` | `account_key`, or `tenant_id`, `client_id`, `client_secret` | ADLS paths |
 | `gcs` | `keyfile` | GCS paths |
+| Your name for the API, not `api` | `api_key`; `username`, `password`; `token`; or `client_id`, `client_secret` | API login; `auth.credentials` refers to this name |
 
 In shared environments, use a `vault` or `env` block in place of `file`. Neither has been tested yet, so try them in a non-production environment first.
 
@@ -166,6 +174,7 @@ spark-submit \
 - [ ] `failOnDataLoss` is `"true"`, or the team accepts silent gaps
 - [ ] Malformed messages are filtered, and someone watches how many are dropped
 - [ ] `auto_offset_toggle` is off for file targets
+- [ ] For an API: `requests_per_second` is within its limit, and someone checks the quarantine folder
 - [ ] `trigger_seconds` and `partitionBy` do not create thousands of small files
 - [ ] A failure email reaches the owner
 - [ ] A stop and restart was tried in the target environment
@@ -180,9 +189,13 @@ spark-submit \
 | “No configuration setting found for key” | A required key is missing | Compare with the example in Step 2 |
 | Restart ignores `starting_offsets` | A checkpoint exists and takes priority | Expected; use a new target and checkpoint to reload |
 | Rows are all NULL | JSON does not match the schema | Fix field names and types; add a filter |
-| New messages never reach a file target | The checkpoint was replaced but the target was not | Use a new `target_path` with the new checkpoint |
+| “target_path … already contains batch” | The checkpoint was replaced but the file target was not | Restore the checkpoint, or use a new `target_path` with a new checkpoint |
 | “is not on the classpath” for hadoop-azure or gcs-connector | Cloud connector not supplied | Add it with `--packages` or `--jars` |
 | `NoClassDefFoundError: Options$OpenFileOptions` on GCS | Connector 3.x on Hadoop 3.3.4 | Use hadoop3-2.2.36 |
 | The latest windows are missing | They are still open; newer data has not moved the watermark past them | Expected; send newer data or shorten `watermark_delay` |
+| “record_path … is not in the response” | Wrong path, or the API sent an error with status 200 | Compare with the top-level fields listed in the message |
+| “format may have changed” | More than `max_percent` of the records failed the checks | Read the quarantine files, fix `schema`, restart |
+| “The API points to …, but base_url is …” | Its next-page links use another host or `http` | Use that address as `base_url`, or `page` or `cursor` paging |
+| “Staged API data … is missing” | Files under the checkpoint were deleted | Use a new checkpoint, and a new target for files |
 | Log warns about rows older than the watermark | Rows arrived later than `watermark_delay`, or one row has a future timestamp | Raise the delay; filter future timestamps |
 | Run-once job waits about a minute before exiting | Shutdown is checked every 60 seconds | Expected |
