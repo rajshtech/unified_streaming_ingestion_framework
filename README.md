@@ -12,7 +12,9 @@ Source (readStream)  ──▶  Transform chain  ──▶  Sink (writeStream)
      S3StreamSource            ├─ SqlSelectTransform  FileStreamSink
      (files / Delta)           ├─ CustomTransform     KafkaStreamSink
                                ├─ FilterTransform
-                               └─ SqlTransform
+                               ├─ SqlTransform
+                               ├─ WatermarkTransform
+                               └─ WindowTransform
 ```
 
 Every pipeline runs through the same entry point, [`UnifiedStreamingManager`](src/main/scala/com/unified_streaming_ingestion_framework/spark/pipelines/UnifiedStreamingManager.scala):
@@ -35,6 +37,7 @@ Source, transform, and sink types are each resolved through a small factory/buil
 | Delta Lake sink (insert and merge/upsert) | ✅ Implemented |
 | Kafka sink (JSON, raw passthrough, Avro / Confluent Avro with Schema Registry, keys, headers, SASL) | ✅ Implemented |
 | `select` / `custom` / `filter` / `sql` / `chain` transforms | ✅ Implemented |
+| Late data: watermarks with tumbling, sliding and session windows | ✅ Implemented |
 | File-based secrets | ✅ Implemented |
 | HashiCorp Vault secrets | ⚠️ Implemented, untested here |
 | Env-var secrets | ⚠️ Implemented, untested here |
@@ -197,6 +200,10 @@ They need `SPARK_HOME` pointing at Spark **3.5.x** (Delta 3.2 does not run on 3.
 | `delta_to_kafka.conf` | Delta table on S3 → Kafka `orders_from_delta` | ✅ Works |
 | `kafka_json_to_kafka_avro.conf` | JSON → filter + SQL → Confluent Avro `orders_enriched_avro`, schema from `src/main/resources/schemas/orders_enriched.avsc` | ✅ Works; decoded with Confluent's `kafka-avro-console-consumer` |
 | `s3_json_to_kafka_avro.conf` | JSON files → Confluent Avro key and value `orders_from_s3_avro`, schemas generated and registered | ✅ Works |
+| `kafka_json_tumbling_window_to_delta_s3.conf` | JSON → 5-minute tumbling windows → Delta on S3, append | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
+| `kafka_json_sliding_window_upsert_delta_s3.conf` | JSON → 10-minute windows every 5 minutes → Delta on S3, MERGE | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
+| `kafka_json_session_window_to_kafka.conf` | JSON → session windows → Kafka `orders_sessions` | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
+| `s3_json_tumbling_window_to_parquet_s3.conf` | JSON files under `s3a://lake/landing/orders_windows/` → tumbling windows → Parquet on S3 | ✅ Works; late rows counted, too-late rows dropped, no duplicates across restarts |
 
 To drop a file into the local S3 landing path: `curl -F "file=@scripts/local/data/orders_batch1.jsonl" http://localhost:8888/buckets/lake/landing/orders/`. Read a topic back with `docker exec kafka kafka-console-consumer --bootstrap-server localhost:9092 --consumer.config /tmp/client.properties --topic <topic> --from-beginning` (after any helper script has written `/tmp/client.properties`).
 
@@ -280,8 +287,60 @@ Every message also carries the Kafka columns `key`, `value`, `topic`, `partition
 | `custom` | `custom_transform: { name: "<expr> as name" }` | Adds derived columns |
 | `filter` | `filters: ["status = 'NEW'", "amount > 100"]` | Keeps rows matching **all** expressions |
 | `sql` | `table`, `query` | Registers the DataFrame as temp view `table` and runs `query` on it |
+| `watermark` | `event_time_column`, `watermark_delay` | Sets how late rows may arrive, for a later `sql` aggregation or `window` |
+| `window` | See [Late data and windows](#late-data-and-windows) | Aggregates into tumbling, sliding or session windows |
 
-`sql` on a stream supports projections, filters, functions, CASE and joins with static tables. Aggregations need a watermark, and the Kafka and file sinks only accept append output; give each `sql` step its own `table` name.
+`sql` on a stream supports projections, filters, functions, CASE and joins with static tables. Aggregations need a `watermark` step first, and the Kafka and file sinks only accept append output; give each `sql` step its own `table` name.
+
+## Late data and windows
+
+Add a `window` step to `transform` to aggregate by event time and wait for late rows. It works with every source and sink.
+
+```hocon
+{ "type": "window",
+  "event_time_column": "event_time",
+  "event_time_expr": "timestamp_millis(event_ts)",   # optional: builds event_time_column
+  "watermark_delay": "10 minutes",                   # how late a row may arrive
+
+  "window_type": "tumbling",                         # tumbling | sliding | session
+  "window_duration": "5 minutes",
+
+  "group_by": ["customer_id"],                       # optional: columns or expressions
+  "aggregations": ["count(*) as order_count", "sum(amount) as total_amount"] }
+```
+
+| `window_type` | Required | Optional | Windows |
+|---|---|---|---|
+| `tumbling` | `window_duration` | `window_offset` | Fixed size, no overlap |
+| `sliding` | `window_duration`, `slide_duration` | `window_offset` | Fixed size, overlapping; a row counts in several windows |
+| `session` | `gap_duration` | — | One per burst of activity; closes after `gap_duration` without a row |
+
+The output has `window_start`, `window_end`, the `group_by` columns and the aggregations; other columns are gone. Windows align to UTC, so a daily window for another time zone needs `window_offset`.
+
+**How late rows are treated.** The watermark is the latest event time seen, minus `watermark_delay`.
+
+- A row for a window that is still open is counted, however late it is.
+- A row whose windows have all closed is dropped. The job logs a warning with the count (`LateDataListener`); the rows themselves are not saved.
+- Rows with a NULL event time are dropped without a warning.
+- A window closes only when newer data moves the watermark past its end. The last windows stay open until then, also between `trigger_once` runs.
+
+**When results are written**
+
+| Sink | Behaviour |
+|---|---|
+| Delta insert, files, Kafka | Each window once, after it closes |
+| Delta upsert (`output_mode: "update"`, the default) | At once, then corrected as rows arrive. Put `window_start` and every `group_by` column in `mergeMatchFields`, and filter out NULL keys |
+| Delta upsert with `output_mode: "append"` | Once, after it closes. Required for session windows |
+
+**Rules**
+
+- Set `auto_offset_toggle: "false"`. The checkpoint holds the open windows, so replacing it would lose them; the job refuses to start otherwise.
+- Use a new checkpoint and target when you change the window, `group_by` or aggregations.
+- Filter out future timestamps, as the templates do. One wrong date in the future closes every window and makes normal rows too late.
+- `spark.sql.shuffle.partitions` is fixed by the first run of a checkpoint; choose it before going live.
+- `infer_schema_dynamically` cannot be combined with a window.
+
+For aggregations written in SQL, put a `watermark` step (`event_time_column`, `watermark_delay`) before the `sql` step. A watermark without an aggregation after it has no effect: pipelines that only append rows already keep every late row.
 
 ## Setting up an S3 / file / Delta source
 
@@ -396,7 +455,7 @@ Pipelines are configured via a single HOCON file, passed with `config_path=...`.
 | `envConfig` | Where to resolve secrets from (`file`, `env`, `vault`, `api`) and S3/ADLS/GCS/schema-registry settings |
 | `source` | `source_type` (`kafka`, `s3`, `adls`, `gcs`, `file`, `delta`) and its settings |
 | `target` | `sink_type` (`delta`, `file` / `s3` / `adls` / `gcs`, `kafka`), path or topic, checkpoint path, trigger, sink-specific options |
-| `transform` | A `chain` of `select` / `custom` / `filter` / `sql` steps applied to the source `DataFrame` |
+| `transform` | A `chain` of `select` / `custom` / `filter` / `sql` / `watermark` / `window` steps applied to the source `DataFrame` |
 
 See the inline comments in [`kafka2delta.conf`](src/main/resources/kafka2delta.conf) for the full set of options — most of the interesting behavior (JSON schema inference mode, SASL toggles, merge vs. insert) is driven from there.
 

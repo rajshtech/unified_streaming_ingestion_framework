@@ -32,6 +32,10 @@ Copy the closest config from `src/main/resources/pipelines/` and rename it after
 | Kafka → Kafka, exact copy | `local/kafka_to_kafka_mirror.conf` |
 | Files → Kafka | `local/s3_json_to_kafka.conf` |
 | Delta → Kafka | `local/delta_to_kafka.conf` |
+| Kafka JSON → tumbling windows → Delta | `local/kafka_json_tumbling_window_to_delta_s3.conf` |
+| Kafka JSON → sliding windows → Delta, upsert | `local/kafka_json_sliding_window_upsert_delta_s3.conf` |
+| Kafka JSON → session windows → Kafka | `local/kafka_json_session_window_to_kafka.conf` |
+| Files → tumbling windows → Parquet | `local/s3_json_tumbling_window_to_parquet_s3.conf` |
 
 ## Step 2: Write the config
 
@@ -179,4 +183,6 @@ spark-submit \
 | New messages never reach a file target | The checkpoint was replaced but the target was not | Use a new `target_path` with the new checkpoint |
 | “is not on the classpath” for hadoop-azure or gcs-connector | Cloud connector not supplied | Add it with `--packages` or `--jars` |
 | `NoClassDefFoundError: Options$OpenFileOptions` on GCS | Connector 3.x on Hadoop 3.3.4 | Use hadoop3-2.2.36 |
+| The latest windows are missing | They are still open; newer data has not moved the watermark past them | Expected; send newer data or shorten `watermark_delay` |
+| Log warns about rows older than the watermark | Rows arrived later than `watermark_delay`, or one row has a future timestamp | Raise the delay; filter future timestamps |
 | Run-once job waits about a minute before exiting | Shutdown is checked every 60 seconds | Expected |

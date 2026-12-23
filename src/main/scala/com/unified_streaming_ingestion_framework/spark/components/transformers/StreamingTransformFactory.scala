@@ -18,6 +18,8 @@ object StreamingTransformFactory {
       case CustomTransform.KEY => CustomTransform(config)
       case FilterTransform.KEY => FilterTransform(config)
       case SqlTransform.KEY => SqlTransform(config)
+      case WatermarkTransform.KEY => WatermarkTransform(config)
+      case WindowTransform.KEY => WindowTransform(config)
       case _ => throw UnknownTransformTypeException(s"Unidentified Transform Configuration: ${_type}")
     }
   }

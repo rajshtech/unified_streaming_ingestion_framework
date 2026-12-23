@@ -26,6 +26,8 @@ import scala.concurrent.duration.SECONDS
  * @param writeStreamOptions: config of options to Spark while writing.
  * @param kafkaPayloadFormat: Data format of incoming data to write process from Kafka topic, JSON, AVRO(default).
  * @param jsonSchemaInferenceType: For JSON payload, the schema inference type option (here it is automatic pull of schema).
+ * @param upsertOutputMode: For upserts of aggregated data: update (default) merges a window every time it changes,
+ *                        append merges it once, after the watermark closes it.
  */
 case class DeltalakeConfig(
                             targetPath: String,
@@ -38,7 +40,8 @@ case class DeltalakeConfig(
                             mergeMatchFields: String,
                             writeStreamOptions: Map[String, String],
                             kafkaPayloadFormat: Option[String],
-                            jsonSchemaInferenceType: Option[String]
+                            jsonSchemaInferenceType: Option[String],
+                            upsertOutputMode: String = "update"
                           )
 
 
@@ -221,7 +224,7 @@ class DeltalakeStreamSink(config: DeltalakeConfig, spark: SparkSession) extends 
     df.writeStream
       .format("delta")
       .foreachBatch(upsertToDelta _)
-      .outputMode("update").trigger(trigger)
+      .outputMode(deltalakeConfig.upsertOutputMode).trigger(trigger)
       .option("checkpointLocation", checkpointPath)
       .options(writeStreamOptions)
       .option("mergeSchema", "true")
@@ -257,6 +260,12 @@ object DeltalakeStreamSink {
       null
     }
 
+    val defaultOutputMode = if (writeOperationType == "upsert") "update" else "append"
+    val outputMode = sinkConfig.getStringOpt("output_mode").getOrElse(defaultOutputMode).trim.toLowerCase
+    require(outputMode == "append" || (outputMode == "update" && writeOperationType == "upsert"),
+      s"output_mode '$outputMode' is not supported for a Delta $writeOperationType; " +
+        "use append, or update with write_operation_type \"upsert\"")
+
     val partitionConfig = sinkConfig.getStringOpt("partitionBy")
 
     var partitionSpec: Option[List[String]] = None
@@ -279,7 +288,8 @@ object DeltalakeStreamSink {
         mergeMatchFields,
         writeStreamOptions,
         kafkaPayloadFormat,
-        jsonSchemaInferenceType
+        jsonSchemaInferenceType,
+        outputMode
       ), spark
     )
 

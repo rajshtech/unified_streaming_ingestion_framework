@@ -14,7 +14,7 @@ flowchart TB
     subgraph app["Spark application (UnifiedStreamingManager)"]
         direction LR
         source["<b>Source</b><br/>KafkaStreamSource<br/>S3StreamSource"]
-        transform["<b>Transform (optional)</b><br/>select, custom, filter, sql, chain"]
+        transform["<b>Transform (optional)</b><br/>select, custom, filter, sql,<br/>watermark, window, chain"]
         sink["<b>Sink</b><br/>DeltalakeStreamSink<br/>FileStreamSink<br/>KafkaStreamSink"]
         source --> transform --> sink
     end
@@ -32,6 +32,61 @@ flowchart TB
 The application also runs a Kafka offset listener, a stop-flag check and failure emails.
 
 Each pipeline is its own Spark application running the same jar. The source, transform and sink are picked from the config by `source_type`, `type` and `sink_type`, so one pipeline’s failure or release does not touch another.
+
+## Supported pipelines
+
+Any source can feed any target; the config picks one of each.
+
+| From | To Delta Lake | To files | To Kafka |
+| --- | --- | --- | --- |
+| **Kafka** (JSON, Avro) | Tested | Tested | Tested |
+| **Files** (json, csv, parquet, orc, avro, text) | Tested | Tested | Tested |
+| **Delta table** | Supported, not tested | Supported, not tested | Tested |
+
+"Tested" means the route has run with at least one format, on the local stack or in the automated tests. Files and Delta tables can be on S3, ADLS, GCS, HDFS or local disk. S3 was tested on a local S3-compatible store and GCS on an emulator; ADLS has not been tested on a real account.
+
+### Ready-made templates
+
+Each template in `src/main/resources/pipelines/` is a complete config to copy.
+
+| Pipeline | Template | Status |
+| --- | --- | --- |
+| Kafka JSON → Delta, append | `local/kafka_json_to_delta_s3.conf` | Tested |
+| Kafka JSON kept as text → Delta | `local/kafka_json_value_to_delta_s3.conf` | Tested |
+| Kafka JSON, schema inferred per batch → Delta | `local/kafka_json_dynamic_to_delta_s3.conf` | Tested |
+| Kafka JSON → Delta, upsert | `local/kafka_json_upsert_delta_s3.conf` | Runs; see [Known limitations](#known-limitations) |
+| Kafka Avro → Delta | `local/kafka_avro_to_delta_s3.conf` | Tested |
+| Kafka JSON → Parquet | `local/kafka_json_to_parquet_s3.conf` | Tested; turn `auto_offset_toggle` off |
+| Kafka JSON → Kafka, filtered and enriched | `local/kafka_json_to_kafka.conf` | Tested |
+| Kafka JSON → Kafka Avro | `local/kafka_json_to_kafka_avro.conf` | Tested |
+| Kafka → Kafka, exact copy | `local/kafka_to_kafka_mirror.conf` | Tested |
+| JSON files → Kafka | `local/s3_json_to_kafka.conf` | Tested |
+| JSON files → Kafka Avro | `local/s3_json_to_kafka_avro.conf` | Tested |
+| Delta → Kafka | `local/delta_to_kafka.conf` | Tested |
+| Kafka JSON → tumbling windows → Delta | `local/kafka_json_tumbling_window_to_delta_s3.conf` | Tested |
+| Kafka JSON → sliding windows → Delta, upsert | `local/kafka_json_sliding_window_upsert_delta_s3.conf` | Tested |
+| Kafka JSON → session windows → Kafka | `local/kafka_json_session_window_to_kafka.conf` | Tested |
+| JSON files → tumbling windows → Parquet | `local/s3_json_tumbling_window_to_parquet_s3.conf` | Tested |
+| Kafka JSON → Delta on ADLS | `cloud/kafka_json_to_delta_adls.conf` | Not run on a real account |
+| Kafka JSON → Parquet on GCS | `cloud/kafka_json_to_parquet_gcs.conf` | Sink tested on an emulator; turn `auto_offset_toggle` off |
+
+## Supported features
+
+| Area | What you can configure |
+| --- | --- |
+| Kafka source | Topic list or name pattern; JSON with a fixed schema, as raw text, or inferred per batch; Confluent Avro; start position; maximum messages per batch; minimum Spark partitions |
+| File and Delta source | New files or rows picked up as they arrive; schema given or inferred at start-up; files per batch |
+| Transforms | Select, derived columns, filters, full SQL, and chains of these |
+| Late data and windows | Watermarks; tumbling, sliding and session windows; a log of rows dropped for being too late |
+| Delta target | Append, with new columns added automatically; upsert (MERGE) on key columns; partitioning |
+| File target | Append parquet, orc, avro, json, csv or text; partitioning; compression |
+| Kafka target | JSON, raw copy, Avro or Confluent Avro; message keys and headers; Schema Registry; producer settings |
+| Triggers | Continuous, every N seconds; or run once over the available data and stop |
+| Recovery | Restart from the checkpoint; optional pick-up of newly added Kafka topics |
+| Security | Kafka SASL PLAIN over TLS; Schema Registry basic auth; S3, ADLS and GCS credentials; secrets from a file, environment variables or Vault |
+| Operations | Stop flag for a clean shutdown; failure emails; offsets committed to a consumer group for lag monitoring |
+
+**Not supported yet:** SQL database targets, joining two streams, a dead-letter output for bad records, Kafka SCRAM, mTLS or IAM login, and secrets from an HTTP API.
 
 ## Pipeline lifecycle
 
@@ -55,6 +110,8 @@ A new source, transform or sink is one class plus one line in its builder; the p
 | `KafkaStreamSource` | `source_type: kafka` | JSON (fixed schema, raw value, or schema inferred per batch) and Confluent Avro; topic list or pattern |
 | `S3StreamSource` | `s3`, `adls`, `gcs`, `file`, `delta` | json, csv, parquet, orc, avro, text and Delta, from any storage |
 | Transforms | `select`, `custom`, `filter`, `sql`, `chain` | Spark SQL expressions; `sql` runs a full query on the stream |
+| `WatermarkTransform`, `WindowTransform` | `watermark`, `window` | Late data; tumbling, sliding and session windows |
+| `LateDataListener` | Always on | Logs how many rows were dropped for arriving too late |
 | `DeltalakeStreamSink` | `sink_type: delta` | Append, or MERGE on key columns |
 | `FileStreamSink` | `file`, `s3`, `adls`, `gcs` | Append parquet, orc, avro, json, csv or text |
 | `KafkaStreamSink` | `sink_type: kafka` | JSON, raw copy, Avro or Confluent Avro; keys and headers |
@@ -77,6 +134,17 @@ The checkpoint is the source of truth for progress. A restart resumes from it, a
 - **Never share or delete a checkpoint.** One checkpoint belongs to one pipeline and one target.
 - **Consumer group offsets are for monitoring only.** Changing them does not move the pipeline.
 - **Adding a topic:** with `auto_offset_toggle: "true"`, the next restart archives the checkpoint and starts the new topic from its earliest message. Do not use this with the file sink; see [Known limitations](#known-limitations).
+
+## Late data and windows
+
+A `window` step aggregates by event time and waits for late rows until the watermark passes the end of the window. Because it is a transform, it works with every source and sink. Settings and examples are in the [README](../README.md#late-data-and-windows).
+
+| Decision | Reason |
+| --- | --- |
+| Windows are opt-in; existing pipelines are unchanged | A window replaces rows with aggregates, and append pipelines already keep late rows |
+| `auto_offset_toggle` is refused with windows | The checkpoint holds the open windows; replacing it would lose them |
+| Session upserts must use `output_mode: "append"` | A late row can join two sessions and change `window_start`, leaving old rows in the table |
+| Too-late rows are counted in the log, not saved | Spark drops them inside the aggregation and does not expose them |
 
 ## Security and secrets
 

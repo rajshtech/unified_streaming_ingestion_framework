@@ -1,12 +1,13 @@
 package com.unified_streaming_ingestion_framework.spark.pipelines
 
-import com.unified_streaming_ingestion_framework.spark.components.transformers.{StreamingTransform, StreamingTransformFactory}
+import com.unified_streaming_ingestion_framework.spark.components.transformers.{StreamingTransform, StreamingTransformFactory, WindowTransform}
 import com.unified_streaming_ingestion_framework.spark.components.utils.CommonUtils.{EmailNotification, GracefullyStopStreamingApplication, ShutdownHook, emailBodyMessage, getTopics, initializeShutdownHook, setS3ConfigIfRequired}
 import com.unified_streaming_ingestion_framework.spark.components.utils.CloudStorageConfig
 import com.unified_streaming_ingestion_framework.spark.components.{ConfigUtil, FileBasedConfig}
 import com.unified_streaming_ingestion_framework.spark.components.utils.CommonUtils.{EmailNotification, ShutdownHook, getTopics, initializeShutdownHook}
 import com.typesafe.config.Config
 import com.unified_streaming_ingestion_framework.spark.components.FileBasedConfig
+import com.unified_streaming_ingestion_framework.spark.components.listeners.LateDataListener
 import com.unified_streaming_ingestion_framework.spark.components.secret_manager.SecretsEngine
 import com.unified_streaming_ingestion_framework.spark.components.sinks.StreamingSinkBuilder
 import com.unified_streaming_ingestion_framework.spark.components.sources.StreamingSourceBuilder
@@ -48,6 +49,8 @@ trait UnifiedStreamingManager extends FileBasedConfig {
       validateArgs()
       initializeSpark()
       initializeMonitoring()
+      if (config.hasPath("transform"))
+        WindowTransform.validatePipeline(config.getConfig("transform"), sourceConfig, sinkConfig)
 
       val inputDf = readStream()
       val processedDf = applyTransformations(inputDf)
@@ -138,6 +141,7 @@ trait UnifiedStreamingManager extends FileBasedConfig {
    */
   private def initializeMonitoring(): Unit = {
     shutdownHook = initializeShutdownHook(controlConfig)
+    spark.streams.addListener(new LateDataListener)
 
     emailNotifier = EmailNotification(
       toAddress,

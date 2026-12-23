@@ -9,5 +9,6 @@ CONFIG="$1"; NAME="$2"; shift 2
   --master "local[*]" \
   --packages "$SPARK_PACKAGES" \
   --jars "$SPARK_JARS" \
+  --conf spark.sql.shuffle.partitions="${SHUFFLE_PARTITIONS:-4}" \
   "$APP_JAR" \
   config_path="$CONFIG" pipeline_name="$NAME" app_name=local spark_master="local[*]" "$@"
