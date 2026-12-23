@@ -1,0 +1,107 @@
+services:
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      # KRaft mode - no Zookeeper needed for a single-node local broker.
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:29093"
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # SASL_PLAINTEXT on :9092 is for clients on the host (the Spark pipeline);
+      # INTERNAL on kafka:29092 is for other containers on this network (Schema Registry).
+      KAFKA_LISTENERS: SASL_PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093
+      KAFKA_ADVERTISED_LISTENERS: SASL_PLAINTEXT://localhost:9092,INTERNAL://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: SASL_PLAINTEXT:SASL_PLAINTEXT,INTERNAL:SASL_PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: SASL_PLAINTEXT
+      KAFKA_SASL_ENABLED_MECHANISMS: PLAIN
+      KAFKA_SASL_MECHANISM_INTER_BROKER_PROTOCOL: PLAIN
+      # PLAIN mechanism accounts for local dev only - broker authenticates itself as "admin"
+      # for inter-broker traffic, and accepts the pipeline's client credentials from config_secrets.
+      # The credentials themselves live in ./docker/secrets/broker_jaas.conf, mounted below.
+      KAFKA_OPTS: "-Djava.security.auth.login.config=/etc/kafka/secrets/broker_jaas.conf"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG4J_LOGGERS: "kafka.controller=INFO,kafka.producer.async.DefaultEventHandler=INFO,state.change.logger=INFO"
+    networks:
+      - kafka-network
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+      - ./docker/secrets/broker_jaas.conf:/etc/kafka/secrets/broker_jaas.conf
+
+  # Confluent Schema Registry for Avro pipelines, on http://localhost:8081.
+  # Authenticates to Kafka as the broker's "admin" user from broker_jaas.conf.
+  schema-registry:
+    image: confluentinc/cp-schema-registry:7.5.0
+    container_name: schema-registry
+    depends_on:
+      - kafka
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: SASL_PLAINTEXT://kafka:29092
+      SCHEMA_REGISTRY_KAFKASTORE_SECURITY_PROTOCOL: SASL_PLAINTEXT
+      SCHEMA_REGISTRY_KAFKASTORE_SASL_MECHANISM: PLAIN
+      SCHEMA_REGISTRY_KAFKASTORE_SASL_JAAS_CONFIG: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required
+        username="${KAFKA_ADMIN_USER:-admin}" password="${KAFKA_ADMIN_PASSWORD:-admin-secret}";
+    networks:
+      - kafka-network
+
+  # S3-compatible object store for local dev (SeaweedFS). S3 API on http://localhost:9000.
+  # MinIO's images are no longer published on Docker Hub/quay, so SeaweedFS is used instead;
+  # the pipeline talks to it over s3a:// exactly as it would to real S3.
+  s3:
+    image: chrislusf/seaweedfs:4.58
+    container_name: s3
+    ports:
+      - "9000:8333"
+      # File browser for the buckets: http://localhost:8888/buckets/lake/
+      # No authentication (it can delete files), so it is bound to this machine only.
+      - "127.0.0.1:8888:8888"
+    environment:
+      # Local dev only - must match s3_access_key / s3_secret_key in config_secrets.
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-localadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-localadmin-secret}
+    entrypoint: >
+      /bin/sh -c '
+      printf "{\"identities\":[{\"name\":\"admin\",\"credentials\":[{\"accessKey\":\"%s\",\"secretKey\":\"%s\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\",\"Tagging\"]}]}" "$$S3_ACCESS_KEY" "$$S3_SECRET_KEY" > /etc/s3.json &&
+      exec weed server -dir=/data -ip=s3 -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/etc/s3.json
+      '
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9333/cluster/status"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - kafka-network
+    volumes:
+      - s3-data:/data
+
+  # One-shot job that creates the "lake" bucket once the object store is healthy, then exits.
+  s3-init:
+    image: chrislusf/seaweedfs:4.58
+    container_name: s3-init
+    depends_on:
+      s3:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c 'echo "s3.bucket.create -name lake" | weed shell -master=s3:9333'
+    networks:
+      - kafka-network
+
+networks:
+  kafka-network:
+    driver: bridge
+
+volumes:
+  kafka-data:
+  s3-data:

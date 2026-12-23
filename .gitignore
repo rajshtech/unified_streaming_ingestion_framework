@@ -1,0 +1,15 @@
+target/
+.idea/
+*.iml
+.flattened-pom.xml
+dependency-reduced-pom.xml
+derby.log
+metastore_db/
+spark-warehouse/
+target_lo/
+run_pipeline*.log
+verify_delta.log
+
+# Secrets - never commit real credentials. See *.example files for the expected format.
+src/main/resources/config_secrets
+docker/secrets/broker_jaas.conf

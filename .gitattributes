@@ -1,0 +1,2 @@
+# Keep LF everywhere: CRLF breaks the shell scripts and multi-line JSON in tests on Windows.
+* text=auto eol=lf

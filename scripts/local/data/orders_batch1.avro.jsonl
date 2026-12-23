@@ -1,0 +1,5 @@
+{"order_id":"o1","customer_id":"c1","amount":10.5,"status":"CREATED","event_ts":1765000000000}
+{"order_id":"o2","customer_id":"c2","amount":20.0,"status":"CREATED","event_ts":1765000001000}
+{"order_id":"o3","customer_id":"c1","amount":5.25,"status":"CREATED","event_ts":1765000002000}
+{"order_id":"o4","customer_id":"c3","amount":99.99,"status":"CREATED","event_ts":1765000003000}
+{"order_id":"o1","customer_id":"c1","amount":10.5,"status":"PAID","event_ts":1765000004000}

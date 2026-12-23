@@ -1,0 +1,3 @@
+{"order_id":"o5","customer_id":"c4","amount":7.0,"status":"CREATED","event_ts":1765000010000}
+{"order_id":"o6","customer_id":"c2","amount":12.0,"status":"CREATED","event_ts":1765000011000}
+{"order_id":"o2","customer_id":"c2","amount":20.0,"status":"SHIPPED","event_ts":1765000012000}
